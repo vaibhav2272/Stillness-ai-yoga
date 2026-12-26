@@ -1,0 +1,103 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function userDoc() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && userDoc().role == 'admin';
+    }
+
+    function isApprovedCoachWithRoutineAccess() {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users/$(request.auth.uid))
+        && userDoc().role == 'coach'
+        && userDoc().coachFeatures.canCreateRoutines == true;
+    }
+
+    function hasLockedCoachFeatures(features) {
+      return features is map
+        && features.keys().hasOnly(['canCreateRoutines', 'canUploadVideos', 'canViewClients'])
+        && features.canCreateRoutines == false
+        && features.canUploadVideos == false
+        && features.canViewClients == false;
+    }
+
+    match /users/{userId} {
+      // Users can read their own profile; admins can read all user profiles.
+      allow read: if isOwner(userId) || isAdmin();
+
+      // New signups can only create their own document as 'user' or 'pending_coach',
+      // with emailVerified false and all coachFeatures disabled until approved.
+      allow create: if isOwner(userId)
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.role in ['user', 'pending_coach']
+        && request.resource.data.emailVerified == false
+        && hasLockedCoachFeatures(request.resource.data.coachFeatures)
+        && request.resource.data.createdAt == request.time;
+
+      // Admins can update role and coachFeatures for any user.
+      // Regular users cannot modify role, coachFeatures, uid, or createdAt.
+      // Owners may sync emailVerified only to match their verified Auth token.
+      allow update: if isAdmin() || (
+        isOwner(userId)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'role',
+          'coachFeatures',
+          'uid',
+          'createdAt'
+        ])
+        && (
+          !request.resource.data.diff(resource.data).affectedKeys().hasAny(['emailVerified'])
+          || request.resource.data.emailVerified == request.auth.token.email_verified
+        )
+      );
+
+      allow delete: if isAdmin();
+    }
+
+    match /routines/{routineId} {
+      // Published routines are readable by any signed-in user; drafts only by owner coach or admin.
+      allow read: if isAdmin()
+        || (isSignedIn() && resource.data.isPublished == true)
+        || (isSignedIn() && resource.data.coachId == request.auth.uid);
+
+      // Coaches with canCreateRoutines can create their own routines.
+      allow create: if isAdmin() || (
+        isApprovedCoachWithRoutineAccess()
+        && request.resource.data.coachId == request.auth.uid
+        && request.resource.data.type in ['pose_hold', 'rep_exercise', 'breathing']
+        && request.resource.data.createdAt == request.time
+      );
+
+      // Owning coach (with canCreateRoutines) or admin can update/delete.
+      allow update: if isAdmin() || (
+        isApprovedCoachWithRoutineAccess()
+        && resource.data.coachId == request.auth.uid
+        && request.resource.data.coachId == request.auth.uid
+      );
+
+      allow delete: if isAdmin() || (
+        isApprovedCoachWithRoutineAccess()
+        && resource.data.coachId == request.auth.uid
+      );
+    }
+
+    // Deny all other collections by default until explicitly opened.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
