@@ -1,32 +1,24 @@
 import Link from "next/link";
-import { ArrowRight, ShieldCheck, Sparkles, Users } from "lucide-react";
+import { ArrowRight, Sparkles, Users } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 
 const ROLE_CARDS = [
   {
-    title: "Client (user)",
+    title: "Client (User)",
     description:
-      "Calm practice space for discovering routines, running AI-guided sessions, and tracking progress.",
-    href: "/user",
-    cta: "Open user layout",
+      "Discover guided yoga flows, strength exercises, and breathing sessions with live alignment scoring and calm voice coaching.",
+    href: "/register",
+    cta: "Start as a client",
     icon: Sparkles,
   },
   {
-    title: "Coach (pending → approved)",
+    title: "Coach",
     description:
-      "New applicants wait on the pending approval screen until promoted by an admin. Tools respect feature toggles.",
-    href: "/coach",
-    cta: "Open coach layout",
+      "Create and share custom yoga, rep-based exercise, and guided breathing routines using live camera or video capture.",
+    href: "/register",
+    cta: "Apply as a coach",
     icon: Users,
-  },
-  {
-    title: "Admin (you)",
-    description:
-      "Review pending_coach applications, approve or reject coaches, and toggle per-coach feature access.",
-    href: "/admin",
-    cta: "Open admin layout",
-    icon: ShieldCheck,
   },
 ];
 
@@ -34,37 +26,39 @@ export default function LandingPage() {
   return (
     <div className="mx-auto max-w-6xl px-4 py-14 sm:px-6 sm:py-20 lg:px-8">
       <div className="max-w-2xl">
-        <Badge tone="sage">Base layout ready</Badge>
+        <Badge tone="sage">AI-guided wellness</Badge>
         <h1 className="mt-5 text-3xl font-semibold tracking-tight text-slate-ink sm:text-5xl sm:leading-[1.12]">
-          Mindful AI yoga &amp; movement, built for three roles.
+          Mindful AI yoga &amp; movement, guided in your browser.
         </h1>
         <p className="mt-4 text-base leading-relaxed text-slate-body sm:text-lg">
-          This starter shell sets up the responsive desktop and mobile navigation,
-          calm sage and slate styling, and role-gated route architecture before
-          feature development begins.
+          Practice calming yoga flows, rep-based exercises, and paced breathing with
+          real-time posture feedback and gentle voice cues on both laptop and mobile.
         </p>
         <div className="mt-8 flex flex-wrap items-center gap-3">
           <Link
-            href="/user"
+            href="/register"
             className="inline-flex h-12 items-center gap-2 rounded-xl bg-sage-500 px-5 text-sm font-medium text-white shadow-xs transition-colors hover:bg-sage-600"
           >
-            Preview dashboards
+            Get started
             <ArrowRight className="h-4 w-4" />
           </Link>
           <Link
-            href="/pending-approval"
+            href="/login"
             className="inline-flex h-12 items-center rounded-xl border border-border-soft bg-surface px-5 text-sm font-medium text-slate-ink transition-colors hover:bg-surface-muted"
           >
-            View pending_coach gate
+            Sign in
           </Link>
         </div>
       </div>
 
-      <section className="mt-14 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <section className="mt-14 grid gap-4 sm:grid-cols-2">
         {ROLE_CARDS.map((card) => {
           const Icon = card.icon;
           return (
-            <Card key={card.href} className="flex flex-col justify-between transition-shadow hover:shadow-[var(--shadow-soft)]">
+            <Card
+              key={card.title}
+              className="flex flex-col justify-between transition-shadow hover:shadow-[var(--shadow-soft)]"
+            >
               <CardHeader>
                 <div className="mb-2 inline-flex h-10 w-10 items-center justify-center rounded-xl bg-sage-50 text-sage-600">
                   <Icon className="h-5 w-5" />
