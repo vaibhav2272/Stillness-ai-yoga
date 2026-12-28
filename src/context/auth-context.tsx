@@ -4,8 +4,9 @@ import * as React from "react";
 import { onAuthStateChanged, signOut, type User } from "firebase/auth";
 import { auth, isFirebaseConfigured } from "@/lib/firebase";
 import {
+  ensureUserProfile,
   fetchUserProfile,
-  syncEmailVerifiedStatus,
+  isRegistrationInProgress,
 } from "@/lib/firestore-users";
 import type { UserProfile } from "@/types/auth";
 
@@ -25,32 +26,29 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [profile, setProfile] = React.useState<UserProfile | null>(null);
   const [loading, setLoading] = React.useState<boolean>(isFirebaseConfigured);
 
-  const loadProfile = React.useCallback(async (firebaseUser: User | null) => {
-    if (!firebaseUser) {
-      setProfile(null);
-      return null;
-    }
-
-    try {
-      const nextProfile = await fetchUserProfile(firebaseUser.uid);
-
-      // Keep Firestore's emailVerified flag aligned with Firebase Auth.
-      if (nextProfile && firebaseUser.emailVerified && !nextProfile.emailVerified) {
-        try {
-          await syncEmailVerifiedStatus(firebaseUser.uid, true);
-          nextProfile.emailVerified = true;
-        } catch {
-          // Non-fatal: Auth token remains source of truth until next refresh.
-        }
+  const loadProfile = React.useCallback(
+    async (firebaseUser: User | null, allowAutoCreate = true) => {
+      if (!firebaseUser) {
+        setProfile(null);
+        return null;
       }
 
-      setProfile(nextProfile);
-      return nextProfile;
-    } catch {
-      setProfile(null);
-      return null;
-    }
-  }, []);
+      try {
+        // Avoid racing with /register while it writes a coach applicant's `pending_coach` doc.
+        const nextProfile =
+          allowAutoCreate && !isRegistrationInProgress()
+            ? await ensureUserProfile(firebaseUser)
+            : await fetchUserProfile(firebaseUser.uid);
+
+        setProfile(nextProfile);
+        return nextProfile;
+      } catch {
+        setProfile(null);
+        return null;
+      }
+    },
+    [],
+  );
 
   React.useEffect(() => {
     if (!isFirebaseConfigured || !auth) {
@@ -60,7 +58,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       setUser(firebaseUser);
-      await loadProfile(firebaseUser);
+      await loadProfile(firebaseUser, !isRegistrationInProgress());
       setLoading(false);
     });
 
@@ -74,7 +72,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     await auth.currentUser.reload();
     const updatedUser = auth.currentUser;
     setUser(updatedUser);
-    return loadProfile(updatedUser);
+    return loadProfile(updatedUser, true);
   }, [loadProfile]);
 
   const logout = React.useCallback(async () => {

@@ -14,6 +14,20 @@ import { db } from "@/lib/firebase";
 import type { Role, UserProfile } from "@/types/auth";
 import type { CoachFeatureKey, CoachFeatures } from "@/types/features";
 
+/** Deduplicates concurrent auto-profile checks between login() and onAuthStateChanged. */
+const inFlightEnsure = new Map<string, Promise<UserProfile>>();
+
+/** Prevents onAuthStateChanged from auto-creating a "user" doc mid-registration. */
+let registrationInProgress = false;
+
+export function setRegistrationInProgress(active: boolean): void {
+  registrationInProgress = active;
+}
+
+export function isRegistrationInProgress(): boolean {
+  return registrationInProgress;
+}
+
 function normalizeTimestamp(value: unknown): string | null {
   if (!value) return null;
   if (value instanceof Timestamp) {
@@ -38,7 +52,7 @@ function normalizeCoachFeatures(raw: unknown): CoachFeatures {
 export function mapUserDoc(uid: string, data: Record<string, unknown>): UserProfile {
   return {
     uid: typeof data.uid === "string" ? data.uid : uid,
-    name: typeof data.name === "string" ? data.name : "Member",
+    name: typeof data.name === "string" ? data.name : "User",
     email: typeof data.email === "string" ? data.email : "",
     role: (data.role as Role) ?? "user",
     emailVerified: Boolean(data.emailVerified),
@@ -52,18 +66,34 @@ export async function createUserProfile(input: {
   name: string;
   email: string;
   role: "user" | "pending_coach";
-}): Promise<void> {
+  emailVerified?: boolean;
+}): Promise<UserProfile> {
   if (!db) throw new Error("Firebase is not configured.");
+
+  const safeName =
+    input.name.trim() || input.email.split("@")[0]?.trim() || "User";
+  const safeEmail = input.email.trim().toLowerCase();
+  const safeVerified = Boolean(input.emailVerified);
 
   await setDoc(doc(db, "users", input.uid), {
     uid: input.uid,
-    name: input.name.trim(),
-    email: input.email.trim().toLowerCase(),
+    name: safeName,
+    email: safeEmail,
     role: input.role,
-    emailVerified: false,
+    emailVerified: safeVerified,
     coachFeatures: { ...LOCKED_COACH_FEATURES },
     createdAt: serverTimestamp(),
   });
+
+  return {
+    uid: input.uid,
+    name: safeName,
+    email: safeEmail,
+    role: input.role,
+    emailVerified: safeVerified,
+    coachFeatures: { ...LOCKED_COACH_FEATURES },
+    createdAt: new Date().toISOString(),
+  };
 }
 
 export async function fetchUserProfile(uid: string): Promise<UserProfile | null> {
@@ -71,6 +101,86 @@ export async function fetchUserProfile(uid: string): Promise<UserProfile | null>
   const snapshot = await getDoc(doc(db, "users", uid));
   if (!snapshot.exists()) return null;
   return mapUserDoc(snapshot.id, snapshot.data() as Record<string, unknown>);
+}
+
+export interface AuthUserLike {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+  emailVerified: boolean;
+}
+
+/**
+ * Fetches `users/{uid}` from Firestore, and if missing, creates it automatically
+ * with safe default fields (`role: "user"`) so valid Firebase Auth accounts never
+ * get stuck on "Account profile not found".
+ */
+export async function ensureUserProfile(
+  firebaseUser: AuthUserLike,
+): Promise<UserProfile> {
+  if (!db) throw new Error("Firebase is not configured.");
+
+  const existingPromise = inFlightEnsure.get(firebaseUser.uid);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const run = async (): Promise<UserProfile> => {
+    const userRef = doc(db!, "users", firebaseUser.uid);
+    const snapshot = await getDoc(userRef);
+
+    if (snapshot.exists()) {
+      const profile = mapUserDoc(
+        snapshot.id,
+        snapshot.data() as Record<string, unknown>,
+      );
+
+      // Keep Firestore emailVerified synced with Firebase Auth.
+      if (firebaseUser.emailVerified && !profile.emailVerified) {
+        try {
+          await syncEmailVerifiedStatus(firebaseUser.uid, true);
+          profile.emailVerified = true;
+        } catch {
+          // Non-fatal: Auth token remains source of truth until next refresh.
+        }
+      }
+
+      return profile;
+    }
+
+    const fallbackName =
+      firebaseUser.displayName?.trim() ||
+      firebaseUser.email?.split("@")[0]?.trim() ||
+      "User";
+    const safeEmail = firebaseUser.email?.trim().toLowerCase() ?? "";
+
+    await setDoc(userRef, {
+      uid: firebaseUser.uid,
+      email: safeEmail,
+      name: fallbackName,
+      role: "user",
+      emailVerified: Boolean(firebaseUser.emailVerified),
+      coachFeatures: { ...LOCKED_COACH_FEATURES },
+      createdAt: serverTimestamp(),
+    });
+
+    return {
+      uid: firebaseUser.uid,
+      email: safeEmail,
+      name: fallbackName,
+      role: "user",
+      emailVerified: Boolean(firebaseUser.emailVerified),
+      coachFeatures: { ...LOCKED_COACH_FEATURES },
+      createdAt: new Date().toISOString(),
+    };
+  };
+
+  const promise = run().finally(() => {
+    inFlightEnsure.delete(firebaseUser.uid);
+  });
+
+  inFlightEnsure.set(firebaseUser.uid, promise);
+  return promise;
 }
 
 export async function syncEmailVerifiedStatus(uid: string, verified: boolean): Promise<void> {

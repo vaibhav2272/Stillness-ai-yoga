@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { useAuth } from "@/context/auth-context";
 import { getAuthErrorMessage } from "@/lib/auth-errors";
 import { auth } from "@/lib/firebase";
-import { fetchUserProfile } from "@/lib/firestore-users";
+import { ensureUserProfile } from "@/lib/firestore-users";
 import { getHomeRouteForRole } from "@/lib/permissions";
 
 export default function LoginPage() {
@@ -29,7 +29,7 @@ export default function LoginPage() {
 
     if (!isFirebaseConfigured || !auth) {
       setError(
-        "Firebase is not configured yet. Add your keys in .env.local to sign in, or use preview mode.",
+        "Firebase is not configured yet. Add your keys in .env.local to sign in.",
       );
       return;
     }
@@ -42,13 +42,9 @@ export default function LoginPage() {
         password,
       );
 
-      const profile = await fetchUserProfile(credential.user.uid);
+      // Automatically creates users/{uid} with safe defaults if missing.
+      const profile = await ensureUserProfile(credential.user);
       await refreshProfile();
-
-      if (!profile) {
-        setError("Account profile not found in Firestore. Please contact support.");
-        return;
-      }
 
       if (!credential.user.emailVerified && profile.role !== "admin") {
         router.push("/verify-email");
@@ -76,11 +72,9 @@ export default function LoginPage() {
           <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-status-pending-border bg-status-pending-bg px-3.5 py-3 text-xs leading-relaxed text-status-pending-fg">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
-              Firebase keys are not set yet. Use{" "}
-              <Link href="/user" className="font-semibold underline">
-                preview mode
-              </Link>{" "}
-              to test every role layout right away.
+              Firebase keys are not set yet. Add them to{" "}
+              <code className="font-mono">.env.local</code> or your Vercel
+              environment variables to enable live sign-in.
             </span>
           </div>
         )}
@@ -130,7 +124,7 @@ export default function LoginPage() {
 
           <Button type="submit" disabled={submitting} className="w-full">
             {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-            Sign in
+            {submitting ? "Signing in..." : "Sign in"}
           </Button>
         </form>
 
@@ -138,8 +132,8 @@ export default function LoginPage() {
           <Link href="/register" className="font-medium text-sage-700 hover:underline">
             Create an account
           </Link>
-          <Link href="/user" className="text-slate-muted hover:text-slate-ink">
-            Skip to preview →
+          <Link href="/" className="text-slate-muted hover:text-slate-ink">
+            Back home
           </Link>
         </div>
       </CardContent>

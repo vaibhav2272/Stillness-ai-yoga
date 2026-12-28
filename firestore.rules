@@ -40,11 +40,15 @@ service cloud.firestore {
       allow read: if isOwner(userId) || isAdmin();
 
       // New signups can only create their own document as 'user' or 'pending_coach',
-      // with emailVerified false and all coachFeatures disabled until approved.
+      // with all coachFeatures disabled until approved. emailVerified must be false
+      // or match the user's verified Firebase Auth token.
       allow create: if isOwner(userId)
         && request.resource.data.uid == request.auth.uid
         && request.resource.data.role in ['user', 'pending_coach']
-        && request.resource.data.emailVerified == false
+        && (
+          request.resource.data.emailVerified == false
+          || request.resource.data.emailVerified == request.auth.token.email_verified
+        )
         && hasLockedCoachFeatures(request.resource.data.coachFeatures)
         && request.resource.data.createdAt == request.time;
 

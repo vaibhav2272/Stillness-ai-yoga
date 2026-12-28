@@ -3,7 +3,11 @@
 import * as React from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { createUserWithEmailAndPassword, sendEmailVerification, updateProfile } from "firebase/auth";
+import {
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  updateProfile,
+} from "firebase/auth";
 import { AlertCircle, CheckCircle2, Loader2 } from "lucide-react";
 import { SpamCheck } from "@/components/shared/spam-check";
 import { Button } from "@/components/ui/button";
@@ -12,7 +16,10 @@ import { Input } from "@/components/ui/input";
 import { useAuth } from "@/context/auth-context";
 import { getAuthErrorMessage } from "@/lib/auth-errors";
 import { auth } from "@/lib/firebase";
-import { createUserProfile } from "@/lib/firestore-users";
+import {
+  createUserProfile,
+  setRegistrationInProgress,
+} from "@/lib/firestore-users";
 import { cn } from "@/lib/utils";
 
 type SignupRole = "user" | "pending_coach";
@@ -63,6 +70,7 @@ export default function RegisterPage() {
     }
 
     setSubmitting(true);
+    setRegistrationInProgress(true);
 
     try {
       // Verify Turnstile server-side when configured.
@@ -88,20 +96,37 @@ export default function RegisterPage() {
 
       await updateProfile(credential.user, { displayName: name.trim() });
 
-      await createUserProfile({
-        uid: credential.user.uid,
-        name: name.trim(),
-        email: email.trim(),
-        role: signupRole,
-      });
+      // Explicitly await Firestore profile creation so any error (e.g. permission-denied)
+      // surfaces clearly to the user instead of leaving an orphaned Auth account silently.
+      try {
+        await createUserProfile({
+          uid: credential.user.uid,
+          name: name.trim(),
+          email: email.trim(),
+          role: signupRole,
+          emailVerified: Boolean(credential.user.emailVerified),
+        });
+      } catch (profileErr) {
+        throw new Error(
+          `Account created, but saving your profile failed: ${getAuthErrorMessage(profileErr)}`,
+        );
+      }
 
-      await sendEmailVerification(credential.user);
+      try {
+        await sendEmailVerification(credential.user);
+      } catch (verifyErr) {
+        // Non-fatal: user can click "Resend Verification Email" on /verify-email.
+        console.warn("Initial verification email failed:", verifyErr);
+      }
+
+      setRegistrationInProgress(false);
       await refreshProfile();
 
       router.push("/verify-email");
     } catch (err) {
       setError(getAuthErrorMessage(err));
     } finally {
+      setRegistrationInProgress(false);
       setSubmitting(false);
     }
   }
@@ -120,11 +145,8 @@ export default function RegisterPage() {
           <div className="mb-4 flex items-start gap-2.5 rounded-xl border border-status-pending-border bg-status-pending-bg px-3.5 py-3 text-xs leading-relaxed text-status-pending-fg">
             <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
             <span>
-              Firebase keys are not set yet. You can preview the dashboard layouts using{" "}
-              <Link href="/user" className="font-semibold underline">
-                preview mode
-              </Link>{" "}
-              or copy <code className="font-mono">.env.local.example</code> to{" "}
+              Firebase keys are not set yet. Copy{" "}
+              <code className="font-mono">.env.local.example</code> to{" "}
               <code className="font-mono">.env.local</code> to enable live sign-up.
             </span>
           </div>
@@ -246,9 +268,11 @@ export default function RegisterPage() {
 
           <Button type="submit" disabled={submitting} className="w-full">
             {submitting && <Loader2 className="h-4 w-4 animate-spin" />}
-            {signupRole === "pending_coach"
-              ? "Apply as Coach"
-              : "Create Client Account"}
+            {submitting
+              ? "Creating account..."
+              : signupRole === "pending_coach"
+                ? "Apply as Coach"
+                : "Create Client Account"}
           </Button>
         </form>
 
@@ -256,8 +280,8 @@ export default function RegisterPage() {
           <Link href="/login" className="font-medium text-sage-700 hover:underline">
             Already have an account?
           </Link>
-          <Link href="/user" className="text-slate-muted hover:text-slate-ink">
-            Preview shell →
+          <Link href="/" className="text-slate-muted hover:text-slate-ink">
+            Back home
           </Link>
         </div>
       </CardContent>
