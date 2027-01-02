@@ -111,7 +111,7 @@ public class UnityCheckInActionReceiver extends BroadcastReceiver {
             .setContentIntent(contentPi)
             .addAction(
                 0,
-                "Going / Starting",
+                "Done",
                 buildActionPendingIntent(context, ACTION_GOING, notificationId, title, isCollege, 1)
             )
             .addAction(

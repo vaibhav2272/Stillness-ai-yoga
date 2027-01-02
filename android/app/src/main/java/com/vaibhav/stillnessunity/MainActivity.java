@@ -589,6 +589,16 @@ public class MainActivity extends BridgeActivity {
         }
 
         @JavascriptInterface
+        public void scheduleTaskReminder(int id, String title, String hhmm, boolean isImportant) {
+            UnityTaskAlarmReceiver.scheduleReminder(MainActivity.this, id, title, hhmm, isImportant);
+        }
+
+        @JavascriptInterface
+        public void cancelTaskReminder(int id) {
+            UnityTaskAlarmReceiver.cancelReminder(MainActivity.this, id);
+        }
+
+        @JavascriptInterface
         public boolean isNetworkConnected() {
             ConnectivityManager cm =
                 (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);

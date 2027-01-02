@@ -1022,10 +1022,12 @@ export function UnityVoiceHome() {
     startFallbackListeningRef.current = startFallbackListening;
   }, [startFallbackListening]);
 
-  const startGeminiLiveSessionRef = useRef<() => Promise<void>>(async () => {});
+  const startGeminiLiveSessionRef = useRef<(autoGreet?: boolean) => Promise<void>>(
+    async () => {},
+  );
 
   // Primary Orb Action: true real-time Gemini Live voice session (no silent robotic fallback)
-  const startGeminiLiveSession = useCallback(async () => {
+  const startGeminiLiveSession = useCallback(async (autoGreetOnWake = false) => {
     setErrorText(null);
     setLiveError(null);
     stopFallbackListening();
@@ -1034,17 +1036,24 @@ export function UnityVoiceHome() {
     setLiveSessionActive(true);
     setLiveState("connecting");
     setLiveModeActive(true);
-    setReplyText("Connecting to Unity Live…");
+    setReplyText(autoGreetOnWake ? "Waking Unity…" : "Connecting to Unity Live…");
 
     const client = new UnityGeminiLiveClient({
       onStateChange: (next) => {
         setLiveState(next);
         if (next === "listening") {
-          setReplyText("Listening — boliye sir.");
+          setReplyText(autoGreetOnWake ? "Say boss" : "Listening — boliye sir.");
         } else if (next === "idle") {
           setLiveSessionActive(false);
           setLiveModeActive(false);
           setAudioLevel(0);
+        }
+      },
+      onSetupComplete: () => {
+        if (autoGreetOnWake) {
+          client.sendTextTurn(
+            "The user just woke you up by saying 'Unity'. Respond out loud immediately with exactly two words: Say boss",
+          );
         }
       },
       onAudioLevel: (lvl) => setAudioLevel(lvl),
@@ -1157,7 +1166,7 @@ export function UnityVoiceHome() {
       if (liveClientRef.current) return;
       window.setTimeout(() => {
         if (!liveClientRef.current) {
-          void startGeminiLiveSessionRef.current();
+          void startGeminiLiveSessionRef.current(true);
         }
       }, 280);
     };

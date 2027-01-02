@@ -19,6 +19,7 @@ export interface UnityLiveCallbacks {
   onUserTranscript: (text: string) => void;
   onUnityTranscript: (text: string) => void;
   onToolCall: (call: UnityToolCall) => Promise<Record<string, unknown>>;
+  onSetupComplete?: () => void;
   onError: (reason: string) => void;
 }
 
@@ -144,6 +145,18 @@ export class UnityGeminiLiveClient {
 
   setMuted(muted: boolean) {
     this.muted = muted;
+  }
+
+  sendTextTurn(text: string): void {
+    if (!this.session || !this.setupComplete || this.closed) return;
+    try {
+      this.session.sendClientContent({
+        turns: text,
+        turnComplete: true,
+      });
+    } catch {
+      // Safe no-op if session is closing
+    }
   }
 
   private stopPlaybackQueue() {
@@ -370,6 +383,7 @@ export class UnityGeminiLiveClient {
       this.setupComplete = true;
       console.info("[unity/live-client] setupComplete received — mic streaming live.");
       this.callbacks.onStateChange("listening");
+      this.callbacks.onSetupComplete?.();
     }
 
     const serverContent = message.serverContent;

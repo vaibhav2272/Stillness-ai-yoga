@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import { Capacitor } from "@capacitor/core";
 import { Eye, EyeOff, Lock, Sparkles } from "lucide-react";
 
 export const UNITY_UNLOCK_KEY = "stillness_unity_unlocked_v1";
@@ -25,6 +26,13 @@ export function UnityAccessGate({ children }: { children: React.ReactNode }) {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    // Bypass the secret-code screen automatically inside the Capacitor Android APK.
+    if (Capacitor.isNativePlatform()) {
+      setUnlocked(true);
+      setHydrated(true);
+      return;
+    }
+
     const syncUnlocked = () => {
       try {
         setUnlocked(window.localStorage.getItem(UNITY_UNLOCK_KEY) === "true");

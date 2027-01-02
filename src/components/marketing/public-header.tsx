@@ -1,7 +1,9 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { Capacitor } from "@capacitor/core";
 import { CalendarClock, Compass, Layers, LogIn } from "lucide-react";
 import { Logo } from "@/components/shared/logo";
 import { InstallAppButton } from "@/components/InstallAppButton";
@@ -15,6 +17,16 @@ export function PublicHeader() {
   const isSignedIn = isFirebaseConfigured && Boolean(user && profile);
 
   const isUnityActive = pathname === "/" || pathname.startsWith("/unity");
+  const [isNativeApk, setIsNativeApk] = useState(false);
+
+  useEffect(() => {
+    setIsNativeApk(Capacitor.isNativePlatform());
+  }, []);
+
+  // Hide non-AI navigation chrome when running inside the AI-only Android APK.
+  if (isNativeApk) {
+    return null;
+  }
 
   return (
     <header className="sticky top-0 z-30 border-b border-border-soft/80 bg-canvas/90 backdrop-blur-md">

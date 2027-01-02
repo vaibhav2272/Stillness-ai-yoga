@@ -41,6 +41,13 @@ interface UnityNativeBridge {
   isFocusShieldEnabled?: () => boolean;
   setFocusShieldEnabled?: (enabled: boolean) => void;
   scheduleSleepAlarms?: (bedtime: string, wakeTime: string) => void;
+  scheduleTaskReminder?: (
+    id: number,
+    title: string,
+    hhmm: string,
+    isImportant: boolean,
+  ) => void;
+  cancelTaskReminder?: (id: number) => void;
   isNetworkConnected?: () => boolean;
   triggerWakeChimeAndOpen?: () => void;
   saveBackupToDocuments?: (json: string) => boolean;
@@ -310,7 +317,7 @@ export async function ensureUnityNotificationChannel(): Promise<boolean> {
             {
               id: UNITY_IMPORTANT_ACTION_TYPE_ID,
               actions: [
-                { id: "going", title: "Going / Starting" },
+                { id: "going", title: "Done" },
                 { id: "delay", title: "Delay 15m" },
                 { id: "skip", title: "Skip", destructive: true },
               ],
@@ -433,6 +440,32 @@ export async function scheduleNativeDayNotifications(input: {
   wakeTime: string;
 }): Promise<void> {
   syncNativeSleepAlarms(input.bedtime, input.wakeTime);
+
+  const bridge = getUnityNativeBridge();
+  if (bridge?.scheduleTaskReminder) {
+    // Schedule exact on-the-minute IST alarms natively via AlarmManager.setExactAndAllowWhileIdle.
+    let alarmId = 7100;
+    for (const block of input.blocks) {
+      if (block.offToday || block.id === "sleep") continue;
+      bridge.scheduleTaskReminder(
+        alarmId++,
+        block.title,
+        block.startTime,
+        Boolean(block.isImportant),
+      );
+    }
+    for (const ev of input.events) {
+      if (ev.date !== input.todayKey || !ev.time || ev.time === "all-day") continue;
+      if (!nextOccurrenceFromHHmm(ev.time, new Date())) continue;
+      bridge.scheduleTaskReminder(
+        alarmId++,
+        ev.title,
+        ev.time,
+        ev.isImportant ?? ev.type === "exam",
+      );
+    }
+    return;
+  }
 
   if (!Capacitor.isNativePlatform()) return;
   try {

@@ -48,9 +48,14 @@
             android:name=".UnitySleepAlarmReceiver"
             android:exported="false" />
 
-        <!-- #3 Inline notification action handler (Going / Delay 15m / Skip) -->
+        <!-- #3 Inline notification action handler (Done / Delay 15m / Skip) -->
         <receiver
             android:name=".UnityCheckInActionReceiver"
+            android:exported="false" />
+
+        <!-- #4 Exact on-time IST task & reminder receiver -->
+        <receiver
+            android:name=".UnityTaskAlarmReceiver"
             android:exported="false" />
 
         <receiver

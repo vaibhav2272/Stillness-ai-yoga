@@ -3,6 +3,7 @@
 import React from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { Capacitor } from "@capacitor/core";
 import {
   BookOpenCheck,
   CalendarClock,
@@ -55,6 +56,19 @@ export function UnityShell({ basePath, children }: UnityShellProps) {
 
   const isMinimalHome =
     !isDashboardUnity && (pathname === "/" || pathname === "/unity");
+  const isNativeApk =
+    hydrated && Capacitor.isNativePlatform() && isMinimalHome;
+
+  if (isNativeApk) {
+    // Pure AI-only full-screen Voice Orb inside the Capacitor Android APK.
+    return (
+      <UnityAccessGate>
+        <div className="min-h-[calc(100dvh-2.5rem)] overflow-hidden rounded-3xl border border-slate-800/80 bg-[#0c1220] text-slate-100 shadow-xl flex flex-col justify-center p-4 sm:p-6">
+          {children}
+        </div>
+      </UnityAccessGate>
+    );
+  }
 
   return (
     <UnityAccessGate>

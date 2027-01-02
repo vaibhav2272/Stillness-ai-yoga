@@ -28,6 +28,7 @@ public class UnityBootReceiver extends BroadcastReceiver {
         // Explicitly anchor reboot alarm restoration to India / Nagpur (Asia/Kolkata, IST).
         Calendar.getInstance(TimeZone.getTimeZone(UnitySleepAlarmReceiver.IST_TIMEZONE_ID));
         UnitySleepAlarmReceiver.scheduleDailyAlarms(context, bedtime, wakeTime);
+        UnityTaskAlarmReceiver.rescheduleAllSavedReminders(context);
 
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
                 == PackageManager.PERMISSION_GRANTED) {

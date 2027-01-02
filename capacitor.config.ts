@@ -5,7 +5,7 @@ const config: CapacitorConfig = {
   appName: 'Unity',
   webDir: 'public',
   server: {
-    url: 'https://stillness-ai-yoga.vercel.app',
+    url: 'https://stillness-ai-yoga.vercel.app/unity',
     cleartext: false,
     errorPath: 'offline.html',
   },
