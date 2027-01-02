@@ -27,6 +27,7 @@ import {
   findDueImportantCheckIn,
   fireTaskNotification,
   listenForCheckInActions,
+  openNativeBackupPicker,
   pauseNativeWakeWordForLive,
   resumeNativeWakeWordAfterLive,
   scheduleNativeDayNotifications,
@@ -86,6 +87,8 @@ export function UnityVoiceHome() {
     replanWithAI,
     toggleUnityVoiceMuted,
     setLiveSessionActive,
+    needsFreshRestore,
+    dismissFreshRestore,
     updateSettings,
   } = useStillness();
 
@@ -1408,6 +1411,27 @@ export function UnityVoiceHome() {
           </button>
         </div>
       </div>
+
+      {/* One-time uninstall-safe restore pill shown ONLY on fresh native APK install */}
+      {needsFreshRestore && (
+        <div className="relative mt-4 flex flex-wrap items-center justify-center gap-2 rounded-full border border-teal-400/35 bg-teal-500/10 px-4 py-1.5 text-xs text-teal-100">
+          <span>Restore 2-year history backup?</span>
+          <button
+            type="button"
+            onClick={() => openNativeBackupPicker()}
+            className="cursor-pointer rounded-full bg-teal-400/25 px-3 py-0.5 font-semibold text-teal-50 hover:bg-teal-400/35"
+          >
+            Select unity_backup.json
+          </button>
+          <button
+            type="button"
+            onClick={dismissFreshRestore}
+            className="cursor-pointer text-slate-400 hover:text-slate-200"
+          >
+            Skip
+          </button>
+        </div>
+      )}
 
       {/* Transient inline check-in pill — visible ONLY when an important task is ringing */}
       {activeCheckIn && (

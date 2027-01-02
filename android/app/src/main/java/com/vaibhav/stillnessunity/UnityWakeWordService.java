@@ -15,6 +15,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.PowerManager;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -69,6 +70,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     private volatile boolean isPausedForLive = false;
     private volatile boolean isDestroyed = false;
     private long lastWakeLaunchMs = 0L;
+    private PowerManager.WakeLock cpuWakeLock;
 
     // Accessed exclusively on voskHandler thread.
     private Model model;
@@ -87,7 +89,55 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         voskThread = new HandlerThread("VoskWakeThread");
         voskThread.start();
         voskHandler = new Handler(voskThread.getLooper());
+        acquireCpuWakeLock();
         ensureChannel();
+    }
+
+    private void acquireCpuWakeLock() {
+        try {
+            if (cpuWakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    cpuWakeLock = pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "Unity:WakeWordCpuLock"
+                    );
+                    cpuWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (cpuWakeLock != null && !cpuWakeLock.isHeld()) {
+                cpuWakeLock.acquire();
+            }
+        } catch (Exception ex) {
+            Log.w(TAG, "Failed to acquire PARTIAL_WAKE_LOCK: " + ex.getMessage());
+        }
+    }
+
+    private void releaseCpuWakeLock() {
+        try {
+            if (cpuWakeLock != null && cpuWakeLock.isHeld()) {
+                cpuWakeLock.release();
+            }
+        } catch (Exception ignored) {
+            // Safe cleanup
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void wakeScreenBriefly() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm == null) return;
+            PowerManager.WakeLock screenLock = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "Unity:WakeWordScreenLock"
+            );
+            screenLock.setReferenceCounted(false);
+            // Automatically releases after 5 seconds.
+            screenLock.acquire(5000L);
+        } catch (Exception ex) {
+            Log.w(TAG, "Failed to wake screen: " + ex.getMessage());
+        }
     }
 
     @Override
@@ -100,6 +150,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
                 stopListeningOnVoskThread();
                 releaseModelOnVoskThread();
             });
+            releaseCpuWakeLock();
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
@@ -138,6 +189,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
             startForeground(NOTIFICATION_ID, note);
         }
 
+        acquireCpuWakeLock();
         voskHandler.post(this::ensureModelAndStartOnVoskThread);
         return START_STICKY;
     }
@@ -414,9 +466,16 @@ public class UnityWakeWordService extends Service implements RecognitionListener
             // Chime failure must never block waking the app.
         }
 
+        // Briefly turn the screen on so Unity wakes up over the lock screen.
+        wakeScreenBriefly();
+
         try {
             Intent openIntent = new Intent(this, MainActivity.class);
-            openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            openIntent.addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK |
+                Intent.FLAG_ACTIVITY_SINGLE_TOP |
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+            );
             openIntent.putExtra(EXTRA_AUTO_START_VOICE, true);
             openIntent.putExtra("wake_triggered", true);
             startActivity(openIntent);
@@ -476,6 +535,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         if (voskThread != null) {
             voskThread.quitSafely();
         }
+        releaseCpuWakeLock();
         super.onDestroy();
     }
 

@@ -37,12 +37,22 @@ import {
   saveUnityStateToFirestore,
 } from "@/lib/unity/firestore";
 import {
-  STRICT_SLEEP_MINUTES,
   buildDailySchedule,
   detectDayModeForDate,
+  formatDuration,
+  formatMinutesToTime,
   getActiveDayMode,
   getDateKeyOffset,
+  parseTimeToMinutes,
+  STRICT_SLEEP_MINUTES,
 } from "@/lib/unity/schedule";
+import {
+  isNativeAndroidBridgeAvailable,
+  listenForNativeBackupRestore,
+  readNativeBackupJson,
+  saveNativeBackupJson,
+  syncNativeSleepAlarms,
+} from "@/lib/unity/notifications";
 import { buildRuleBasedPlan } from "@/lib/unity/scheduler";
 import {
   computeStreaks,
@@ -74,7 +84,6 @@ import {
   speakUnity,
   stopUnitySpeech,
 } from "@/lib/unity/unity";
-import { formatDuration, formatMinutesToTime, parseTimeToMinutes } from "@/lib/unity/schedule";
 
 export type WakeWordStatus = "off" | "listening" | "unsupported" | "error";
 export type CloudSyncState = "local" | "syncing" | "synced" | "offline";
@@ -223,6 +232,8 @@ interface StillnessContextValue {
   clearLogs: () => void;
   exportBackupJson: () => string;
   importBackupJson: (jsonText: string) => { ok: boolean; error?: string };
+  needsFreshRestore: boolean;
+  dismissFreshRestore: () => void;
   resetAllData: () => void;
 }
 
@@ -274,12 +285,14 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
   const [focusShieldOpen, setFocusShieldOpen] = useState(false);
   const [liveSessionActive, setLiveSessionActive] = useState(false);
   const [wakeError, setWakeError] = useState(false);
+  const [needsFreshRestore, setNeedsFreshRestore] = useState(false);
 
   const wakeRecRef = useRef<SpeechRecognitionInstanceLike | null>(null);
   const lastWakeTriggerRef = useRef<number>(0);
   const syncedUidRef = useRef<string | null>(null);
   const remoteReadyForUidRef = useRef<string | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const nativeBackupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressNextCloudSaveRef = useRef<boolean>(false);
   const stateRef = useRef<StillnessState>(state);
   const activeUidRef = useRef<string | null>(activeUid);
@@ -440,6 +453,38 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     if (!activeUid) {
       remoteReadyForUidRef.current = null;
       setCloudSyncState("local");
+
+      // On fresh native Android install (empty localStorage), try restoring
+      // from Documents/UnityBackup/unity_backup.json automatically, or offer a 1-tap restore.
+      if (!localExists && isNativeAndroidBridgeAvailable()) {
+        const autoJson = readNativeBackupJson();
+        if (autoJson && autoJson.trim()) {
+          try {
+            const parsed = JSON.parse(autoJson);
+            const restored = validateAndNormalizeState({
+              ...parsed,
+              lastUpdatedAt: new Date().toISOString(),
+            });
+            stateRef.current = restored;
+            setState(restored);
+            saveStateToStorage(restored, null);
+            const { dayMode } = getActiveDayMode(restored.settings, todayKey);
+            const sched = buildDailySchedule(restored.settings, dayMode, todayKey);
+            syncNativeSleepAlarms(restored.settings.bedtime, sched.wakeTime);
+            setNeedsFreshRestore(false);
+            return;
+          } catch {
+            // Fall through to one-time picker prompt.
+          }
+        }
+        try {
+          const dismissed =
+            window.localStorage.getItem("unity_fresh_restore_dismissed_v1") === "1";
+          if (!dismissed) setNeedsFreshRestore(true);
+        } catch {
+          setNeedsFreshRestore(true);
+        }
+      }
       return;
     }
 
@@ -496,12 +541,28 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     return () => {
       cancelled = true;
     };
-  }, [hydrated, activeUid]);
+  }, [hydrated, activeUid, todayKey]);
 
   // Persist immediately to scoped localStorage + debounced write to Firestore
+  // AND uninstall-safe Documents/UnityBackup/unity_backup.json on Android APK.
   useEffect(() => {
     if (!hydrated) return;
     saveStateToStorage(state, activeUid);
+
+    if (isNativeAndroidBridgeAvailable()) {
+      if (nativeBackupTimerRef.current) {
+        clearTimeout(nativeBackupTimerRef.current);
+      }
+      nativeBackupTimerRef.current = setTimeout(() => {
+        const hasMeaningfulData =
+          Object.keys(state.dailyHistory ?? {}).length > 0 ||
+          (state.upcomingEvents?.length ?? 0) > 0 ||
+          Boolean(state.latestPlan);
+        if (hasMeaningfulData) {
+          saveNativeBackupJson(JSON.stringify(state));
+        }
+      }, 1200);
+    }
 
     if (suppressNextCloudSaveRef.current) {
       suppressNextCloudSaveRef.current = false;
@@ -2077,15 +2138,43 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
           ...parsed,
           lastUpdatedAt: new Date().toISOString(),
         });
+        stateRef.current = normalized;
         setState(normalized);
         saveStateToStorage(normalized, activeUid);
+        setNeedsFreshRestore(false);
+        // Re-schedule native Android 05:30 / 21:30 Sleep Lock alarms immediately after restore.
+        const { dayMode } = getActiveDayMode(normalized.settings, todayKey);
+        const sched = buildDailySchedule(normalized.settings, dayMode, todayKey);
+        syncNativeSleepAlarms(normalized.settings.bedtime, sched.wakeTime);
+        try {
+          window.localStorage.setItem("unity_fresh_restore_dismissed_v1", "1");
+        } catch {
+          // Ignore
+        }
         return { ok: true };
       } catch {
         return { ok: false, error: "Invalid JSON backup file." };
       }
     },
-    [activeUid],
+    [activeUid, todayKey],
   );
+
+  // Listen for user-picked backup JSON returned by Android ACTION_OPEN_DOCUMENT.
+  useEffect(() => {
+    if (!hydrated) return;
+    return listenForNativeBackupRestore((jsonText) => {
+      importBackupJson(jsonText);
+    });
+  }, [hydrated, importBackupJson]);
+
+  const dismissFreshRestore = useCallback(() => {
+    setNeedsFreshRestore(false);
+    try {
+      window.localStorage.setItem("unity_fresh_restore_dismissed_v1", "1");
+    } catch {
+      // Ignore
+    }
+  }, []);
 
   const resetAllData = useCallback(() => {
     const fresh: StillnessState = {
@@ -2169,6 +2258,8 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     clearLogs,
     exportBackupJson,
     importBackupJson,
+    needsFreshRestore,
+    dismissFreshRestore,
     resetAllData,
   };
 

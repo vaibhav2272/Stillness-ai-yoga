@@ -38,6 +38,9 @@ interface UnityNativeBridge {
   scheduleSleepAlarms?: (bedtime: string, wakeTime: string) => void;
   isNetworkConnected?: () => boolean;
   triggerWakeChimeAndOpen?: () => void;
+  saveBackupToDocuments?: (json: string) => boolean;
+  readBackupFromDocuments?: () => string;
+  pickBackupFile?: () => void;
 }
 
 function getUnityNativeBridge(): UnityNativeBridge | null {
@@ -124,6 +127,48 @@ export function setNativeFocusShieldEnabled(enabled: boolean): void {
   } catch {
     // Ignore outside native Android APK.
   }
+}
+
+export function isNativeAndroidBridgeAvailable(): boolean {
+  return Boolean(getUnityNativeBridge()?.saveBackupToDocuments);
+}
+
+export function saveNativeBackupJson(json: string): boolean {
+  try {
+    return Boolean(getUnityNativeBridge()?.saveBackupToDocuments?.(json));
+  } catch {
+    return false;
+  }
+}
+
+export function readNativeBackupJson(): string {
+  try {
+    return getUnityNativeBridge()?.readBackupFromDocuments?.() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function openNativeBackupPicker(): void {
+  try {
+    getUnityNativeBridge()?.pickBackupFile?.();
+  } catch {
+    // Ignore outside native Android APK.
+  }
+}
+
+export function listenForNativeBackupRestore(
+  onRestore: (json: string) => void,
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  const handler = (event: Event) => {
+    const custom = event as CustomEvent<string>;
+    if (typeof custom.detail === "string" && custom.detail.trim()) {
+      onRestore(custom.detail);
+    }
+  };
+  window.addEventListener("unity:backup-restored", handler);
+  return () => window.removeEventListener("unity:backup-restored", handler);
 }
 
 /**
