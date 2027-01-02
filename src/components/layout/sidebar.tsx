@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
+  CalendarClock,
   Compass,
   Home,
   Layers,
@@ -28,6 +29,7 @@ export const NAV_ICONS: Record<NavIconName, React.ComponentType<{ className?: st
   home: Home,
   sparkles: Sparkles,
   compass: Compass,
+  calendarClock: CalendarClock,
   activity: Activity,
   user: User,
   users: Users,

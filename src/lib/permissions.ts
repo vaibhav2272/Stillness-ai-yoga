@@ -17,6 +17,10 @@ export function getHomeRouteForRole(role: Role): string {
 export function canAccessRoute(role: Role, pathname: string): boolean {
   if (pathname.startsWith("/admin")) return role === "admin";
   if (pathname.startsWith("/coach")) return role === "coach" || role === "admin";
+  // Unity is shared by any verified signed-in user, coach, or admin.
+  if (pathname.startsWith("/user/unity")) {
+    return role === "user" || role === "coach" || role === "admin";
+  }
   if (pathname.startsWith("/user")) return role === "user" || role === "admin";
   if (pathname.startsWith("/pending-approval")) return isPendingOrRejectedCoach(role);
   return true;

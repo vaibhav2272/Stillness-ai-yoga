@@ -70,6 +70,11 @@ service cloud.firestore {
       );
 
       allow delete: if isAdmin();
+
+      // Per-user private Unity planner state (routine, syllabus, streaks, logs, notes).
+      match /unity/{docId} {
+        allow read, write: if isOwner(userId);
+      }
     }
 
     match /routines/{routineId} {
