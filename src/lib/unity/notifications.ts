@@ -9,9 +9,18 @@ export const PERSISTENT_CHECKIN_INTERVAL_MS = 3 * 60 * 1000; // ~3 minutes
 interface UnityNativeBridge {
   pauseWakeWordService?: () => void;
   resumeWakeWordService?: () => void;
+  isIgnoringBatteryOptimizations?: () => boolean;
+  requestBatteryOptimizationExemption?: () => void;
   hasOverlayPermission?: () => boolean;
+  openOverlaySettings?: () => void;
   requestOverlayPermission?: () => void;
+  hasUsageAccessPermission?: () => boolean;
+  openUsageAccessSettings?: () => void;
+  isFocusShieldEnabled?: () => boolean;
+  setFocusShieldEnabled?: (enabled: boolean) => void;
   scheduleSleepAlarms?: (bedtime: string, wakeTime: string) => void;
+  isNetworkConnected?: () => boolean;
+  triggerWakeChimeAndOpen?: () => void;
 }
 
 function getUnityNativeBridge(): UnityNativeBridge | null {
@@ -39,6 +48,30 @@ export function resumeNativeWakeWordAfterLive(): void {
 export function syncNativeSleepAlarms(bedtime: string, wakeTime: string): void {
   try {
     getUnityNativeBridge()?.scheduleSleepAlarms?.(bedtime, wakeTime);
+  } catch {
+    // Ignore when running outside native Android APK.
+  }
+}
+
+export function requestNativeBatteryExemption(): void {
+  try {
+    getUnityNativeBridge()?.requestBatteryOptimizationExemption?.();
+  } catch {
+    // Ignore when running outside native Android APK.
+  }
+}
+
+export function openNativeOverlaySettings(): void {
+  try {
+    getUnityNativeBridge()?.openOverlaySettings?.();
+  } catch {
+    // Ignore when running outside native Android APK.
+  }
+}
+
+export function setNativeFocusShieldEnabled(enabled: boolean): void {
+  try {
+    getUnityNativeBridge()?.setFocusShieldEnabled?.(enabled);
   } catch {
     // Ignore when running outside native Android APK.
   }

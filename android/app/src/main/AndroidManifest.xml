@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <application
         android:allowBackup="true"
@@ -24,11 +25,21 @@
 
         </activity>
 
-        <!-- #1 Auto Wake-Up ("Unity") Foreground Service scaffold -->
+        <!-- #1 Real Offline "Unity" Wake-Word Foreground Service (Vosk) -->
         <service
             android:name=".UnityWakeWordService"
             android:exported="false"
             android:foregroundServiceType="microphone" />
+
+        <!-- #4 Optional Focus Shield Overlay Service (off by default until enabled) -->
+        <service
+            android:name=".UnityFocusShieldService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Optional Focus Shield reminder overlay during active study blocks" />
+        </service>
 
         <!-- #3 Daily Sleep Lock alarms (05:30 wake & 21:30 bedtime) -->
         <receiver
@@ -60,9 +71,10 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- #1 Foreground Service for optional "Unity" wake-word detection -->
+    <!-- #1 Foreground Service & Battery Exemption for offline "Unity" wake-word -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- #3 Smart notifications & locked-screen Sleep Lock alarms -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
@@ -71,6 +83,10 @@
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
 
-    <!-- #4 Optional Focus Shield overlay permission (off by default until user enables it) -->
+    <!-- #4 Optional Focus Shield overlay & usage stats (off by default until user enables) -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission
+        android:name="android.permission.PACKAGE_USAGE_STATS"
+        tools:ignore="ProtectedPermissions" />
 </manifest>
