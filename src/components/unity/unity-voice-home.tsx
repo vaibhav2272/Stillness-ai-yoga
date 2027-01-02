@@ -4,88 +4,90 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import {
   AlertCircle,
-  BookOpenCheck,
-  CalendarClock,
-  Check,
-  ChevronDown,
-  ChevronUp,
-  LineChart,
   Loader2,
   Lock,
   Mic,
   MicOff,
-  MoonStar,
   PhoneOff,
   Send,
   Settings,
   Sparkles,
-  Sun,
   Volume2,
   VolumeX,
-  X,
 } from "lucide-react";
 import { useStillness } from "@/context/unity-context";
-import { TRACK_META } from "@/lib/unity/defaults";
 import {
   UnityGeminiLiveClient,
   type LiveSessionState,
   type UnityToolCall,
 } from "@/lib/unity/live-client";
-import { formatDuration, getDateKeyOffset } from "@/lib/unity/schedule";
+import {
+  buildDailySchedule,
+  formatDuration,
+  getActiveDayMode,
+  getDateKeyOffset,
+} from "@/lib/unity/schedule";
 import {
   FREE_TIME_SUGGESTIONS,
   type SpeechRecognitionInstanceLike,
-  type UnityRevealPanel,
-  detectRevealPanel,
   extractDurationFromSpeech,
   getActiveBlockAndSleepCountdown,
   getSpeechRecognitionCtor,
   isConfirmIntent,
   isDisruptionIntent,
+  isFuturePlanQueryIntent,
   isHinglishText,
-  isMorningNow,
+  isHistoryQueryIntent,
   isNoStudyIntent,
   isReplanIntent,
+  isSkipCollegeIntent,
+  isTaskDeleteIntent,
+  isTaskUpdateIntent,
+  matchTaskByName,
+  normalizeTaskCategory,
   speakUnity,
   stopUnitySpeech,
 } from "@/lib/unity/unity";
-import { PlanTaskList } from "@/components/unity/plan-task-list";
-import { TRACK_COLOR_BAR } from "@/components/unity/category-style";
-import type { TrackId } from "@/types/unity";
 
 export function UnityVoiceHome() {
   const {
     state,
+    getLatestState,
     hydrated,
     todayKey,
     activeDayMode,
     todaySchedule,
-    todayLog,
     speechSupported,
     aiLoading,
-    toggleBlockComplete,
-    togglePlannedTaskComplete,
-    moveSundayTaskToTomorrow,
-    addManualLibraryTask,
+    updateTask,
+    deleteTask,
+    deleteAllTasksExcept,
+    addTask,
+    getDayHistory,
+    addFutureEvent,
+    getUpcomingEvents,
+    deleteFutureEvent,
     applyDisruption,
     applyNoStudy,
+    skipCollegeToday,
+    rescheduleCollege,
     scheduleFreeTimeActivity,
     replanWithAI,
     toggleUnityVoiceMuted,
+    setLiveSessionActive,
     updateSettings,
   } = useStillness();
 
   const unityLang = state.settings.unityLanguage ?? "en-IN";
 
-  const [activePanel, setActivePanel] = useState<UnityRevealPanel>("none");
   const [commandInput, setCommandInput] = useState("");
   const [liveState, setLiveState] = useState<LiveSessionState>("idle");
   const [liveModeActive, setLiveModeActive] = useState(false);
   const [liveMuted, setLiveMuted] = useState(false);
   const [audioLevel, setAudioLevel] = useState(0);
-  const [fallbackStatus, setFallbackStatus] = useState<string | null>(null);
+  const [liveError, setLiveError] = useState<string | null>(null);
+  const [fallbackVoiceEnabled, setFallbackVoiceEnabled] = useState(false);
 
-  // Fallback SpeechRecognition / TTS states
   const [listening, setListening] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [liveTranscript, setLiveTranscript] = useState("");
@@ -100,14 +102,23 @@ export function UnityVoiceHome() {
   const liveClientRef = useRef<UnityGeminiLiveClient | null>(null);
   const recRef = useRef<SpeechRecognitionInstanceLike | null>(null);
   const mutedRef = useRef(state.settings.unityVoiceMuted);
+  const fallbackEnabledRef = useRef(fallbackVoiceEnabled);
   const langRef = useRef(unityLang);
   const awaitingRef = useRef(awaitingFreeTime);
   const freeMinutesRef = useRef(freeMinutesOpen);
   const speakingRef = useRef(false);
+  const todayKeyRef = useRef(todayKey);
+  const latestStateRef = useRef(state);
+  const handleLiveToolCallRef = useRef<
+    (call: UnityToolCall) => Promise<Record<string, unknown>>
+  >(async () => ({ ok: false, error: "Not ready" }));
 
   useEffect(() => {
     mutedRef.current = state.settings.unityVoiceMuted;
   }, [state.settings.unityVoiceMuted]);
+  useEffect(() => {
+    fallbackEnabledRef.current = fallbackVoiceEnabled;
+  }, [fallbackVoiceEnabled]);
   useEffect(() => {
     langRef.current = unityLang;
   }, [unityLang]);
@@ -117,6 +128,12 @@ export function UnityVoiceHome() {
   useEffect(() => {
     freeMinutesRef.current = freeMinutesOpen;
   }, [freeMinutesOpen]);
+  useEffect(() => {
+    todayKeyRef.current = todayKey;
+  }, [todayKey]);
+  useEffect(() => {
+    latestStateRef.current = state;
+  }, [state]);
 
   // Refresh active block & sleep countdown every 30s
   useEffect(() => {
@@ -150,15 +167,17 @@ export function UnityVoiceHome() {
 
   const endLiveSession = useCallback(() => {
     if (liveClientRef.current) {
-      liveClientRef.current.disconnect();
+      const client = liveClientRef.current;
       liveClientRef.current = null;
+      client.disconnect();
     }
+    setLiveSessionActive(false);
     setLiveModeActive(false);
     setLiveMuted(false);
     setLiveState("idle");
     setAudioLevel(0);
     setLiveTranscript("");
-  }, []);
+  }, [setLiveSessionActive]);
 
   useEffect(() => {
     return () => {
@@ -168,34 +187,26 @@ export function UnityVoiceHome() {
     };
   }, [endLiveSession, stopFallbackListening]);
 
-  // Handle Gemini Live background function calls silently while talking
+  // Silent background tool handler — keeps Unity's internal schedule state synced in localStorage.
   const handleLiveToolCall = useCallback(
     async (call: UnityToolCall): Promise<Record<string, unknown>> => {
-      if (call.name === "show_panel") {
-        const panel = String(call.args.panel ?? "none");
-        if (
-          panel === "schedule" ||
-          panel === "syllabus" ||
-          panel === "sunday" ||
-          panel === "none"
-        ) {
-          setActivePanel(panel);
-          return { ok: true, panel };
-        }
-        return { ok: false, error: "Invalid panel name" };
-      }
+      const freshState = getLatestState();
+      latestStateRef.current = freshState;
+      const allTodayTasks = freshState.latestPlan?.tomorrowPlan ?? [];
+      const allSundayTasks = freshState.latestPlan?.sundayQueue ?? [];
+      const combinedTasks = [...allTodayTasks, ...allSundayTasks];
 
       if (call.name === "move_study_to_sunday") {
         const reason = String(call.args.reason ?? "no study today");
         const res = applyNoStudy(reason, true);
+        latestStateRef.current = getLatestState();
         setAwaitingFreeTime(true);
         setFreeMinutesOpen(res.freeMinutes);
-        setActivePanel("sunday");
         return {
           ok: true,
           movedCount: res.movedToSunday.length,
           freeMinutes: res.freeMinutes,
-          bedtime: state.settings.bedtime,
+          bedtime: latestStateRef.current.settings.bedtime,
           sleepLockProtected: true,
         };
       }
@@ -203,13 +214,22 @@ export function UnityVoiceHome() {
       if (call.name === "add_remaining_time_plan") {
         const activity = String(call.args.activity ?? "Rest & relax");
         const rawMins = Number(call.args.minutes);
+        const { dayMode } = getActiveDayMode(
+          freshState.settings,
+          todayKeyRef.current,
+        );
+        const freshSched = buildDailySchedule(
+          freshState.settings,
+          dayMode,
+          todayKeyRef.current,
+        );
         const mins =
           Number.isFinite(rawMins) && rawMins > 0
             ? Math.round(rawMins)
-            : freeMinutesRef.current || Math.max(20, todaySchedule.libraryWindowMinutes);
+            : freeMinutesRef.current || Math.max(20, freshSched.libraryWindowMinutes);
         scheduleFreeTimeActivity(activity, mins);
+        latestStateRef.current = getLatestState();
         setAwaitingFreeTime(false);
-        setActivePanel("schedule");
         return {
           ok: true,
           activity,
@@ -218,27 +238,256 @@ export function UnityVoiceHome() {
         };
       }
 
+      if (call.name === "update_task") {
+        const taskName = String(call.args.taskName ?? "").trim();
+        const target = matchTaskByName(combinedTasks, taskName);
+        if (!target) {
+          return {
+            ok: false,
+            error: `Could not find a task matching "${taskName}".`,
+            availableTasks: combinedTasks.map((t) => t.title),
+          };
+        }
+        const newTitle =
+          typeof call.args.newTitle === "string"
+            ? call.args.newTitle.trim()
+            : undefined;
+        const rawMinutes = Number(call.args.newMinutes);
+        const newMinutes =
+          Number.isFinite(rawMinutes) && rawMinutes >= 5
+            ? Math.round(rawMinutes)
+            : undefined;
+        const newTime =
+          typeof call.args.newTime === "string"
+            ? call.args.newTime.trim()
+            : undefined;
+
+        const res = updateTask(target.id, {
+          title: newTitle || undefined,
+          durationMinutes: newMinutes,
+          slotLabel: newTime || undefined,
+        });
+        latestStateRef.current = res.snapshot;
+        return {
+          ok: res.ok,
+          updatedTask: res.task?.title ?? target.title,
+          minutes: res.task?.durationMinutes ?? target.durationMinutes,
+          slotLabel: res.task?.slotLabel ?? target.slotLabel,
+          list: res.list,
+        };
+      }
+
+      if (call.name === "skip_college") {
+        const res = skipCollegeToday();
+        latestStateRef.current = res.snapshot;
+        return {
+          ok: true,
+          collegeSkipped: true,
+          openWindowMinutes: res.openWindowMinutes,
+          sleepLockProtected: true,
+        };
+      }
+
+      if (call.name === "reschedule_college") {
+        const startTime =
+          typeof call.args.startTime === "string" ? call.args.startTime : undefined;
+        const endTime =
+          typeof call.args.endTime === "string" ? call.args.endTime : undefined;
+        const restore =
+          typeof call.args.restore === "boolean" ? call.args.restore : false;
+        const res = rescheduleCollege({ startTime, endTime, restore });
+        latestStateRef.current = res.snapshot;
+        return {
+          ok: true,
+          collegeStart: res.collegeStart,
+          collegeEnd: res.collegeEnd,
+          restored: restore,
+          sleepLockProtected: true,
+        };
+      }
+
+      if (call.name === "delete_task") {
+        const taskName = String(call.args.taskName ?? "").trim();
+        // Allow deleting College block directly even if model calls delete_task("college").
+        if (/\bcollege\b/i.test(taskName)) {
+          const res = skipCollegeToday();
+          latestStateRef.current = res.snapshot;
+          return {
+            ok: true,
+            deletedTask: "College",
+            openWindowMinutes: res.openWindowMinutes,
+            sleepLockProtected: true,
+          };
+        }
+        const target = matchTaskByName(combinedTasks, taskName);
+        if (!target) {
+          return {
+            ok: false,
+            error: `Could not find a task matching "${taskName}".`,
+            availableTasks: combinedTasks.map((t) => t.title),
+          };
+        }
+        const res = deleteTask(target.id);
+        latestStateRef.current = res.snapshot;
+        return {
+          ok: res.ok,
+          deletedTask: target.title,
+          list: res.list,
+          remainingCount: res.snapshot.latestPlan?.tomorrowPlan.length ?? 0,
+        };
+      }
+
+      if (call.name === "delete_all_except") {
+        const rawKeep = Array.isArray(call.args.keepKeywords)
+          ? call.args.keepKeywords.map((v) => String(v))
+          : [];
+        const keepsCollege = rawKeep.some((kw) => /college/i.test(kw));
+        let collegeSkipped = false;
+        if (!keepsCollege) {
+          const collegeRes = skipCollegeToday();
+          latestStateRef.current = collegeRes.snapshot;
+          collegeSkipped = true;
+        }
+        const res = deleteAllTasksExcept(rawKeep);
+        latestStateRef.current = res.snapshot;
+        return {
+          ok: res.ok,
+          deletedCount: res.deletedCount,
+          collegeSkipped,
+          keptTasks: res.keptTasks.map((t) => t.title),
+          sleepLockProtected: true,
+        };
+      }
+
+      if (call.name === "add_task") {
+        const title = String(call.args.title ?? "").trim();
+        const rawMinutes = Number(call.args.minutes);
+        const minutes =
+          Number.isFinite(rawMinutes) && rawMinutes >= 5
+            ? Math.round(rawMinutes)
+            : 30;
+        const category =
+          typeof call.args.category === "string"
+            ? call.args.category
+            : undefined;
+        if (!title) {
+          return { ok: false, error: "Task title is required." };
+        }
+        const created = addTask({
+          title,
+          durationMinutes: minutes,
+          track: normalizeTaskCategory(category),
+          slotLabel: "Added via Unity",
+          reason: "Added by voice in Unity Live.",
+        });
+        latestStateRef.current = getLatestState();
+        return {
+          ok: Boolean(created),
+          addedTask: created?.title ?? title,
+          minutes: created?.durationMinutes ?? minutes,
+        };
+      }
+
+      if (call.name === "get_day_history") {
+        const dateQuery = String(call.args.date ?? "yesterday");
+        const res = getDayHistory(dateQuery);
+        if (!res.found || !res.snapshot) {
+          return {
+            ok: true,
+            found: false,
+            date: res.date,
+            message: `No saved history found for ${res.date}.`,
+            availableDates: res.availableDates,
+          };
+        }
+        return {
+          ok: true,
+          found: true,
+          date: res.date,
+          snapshot: res.snapshot,
+        };
+      }
+
+      if (call.name === "add_future_event") {
+        const date = String(call.args.date ?? "tomorrow");
+        const title = String(call.args.title ?? "").trim();
+        const time =
+          typeof call.args.time === "string" ? call.args.time : undefined;
+        const rawMins = Number(call.args.durationMinutes);
+        const durationMinutes =
+          Number.isFinite(rawMins) && rawMins > 0 ? Math.round(rawMins) : undefined;
+        const type =
+          typeof call.args.type === "string" ? call.args.type : "custom";
+        const res = addFutureEvent({ date, title, time, durationMinutes, type });
+        latestStateRef.current = res.snapshot;
+        return {
+          ok: res.ok,
+          event: res.event ?? null,
+          sleepLockProtected: true,
+        };
+      }
+
+      if (call.name === "get_upcoming_events") {
+        const date =
+          typeof call.args.date === "string" ? call.args.date : undefined;
+        const res = getUpcomingEvents(date);
+        return {
+          ok: true,
+          dateFilter: res.dateFilter,
+          count: res.events.length,
+          events: res.events,
+        };
+      }
+
+      if (call.name === "delete_future_event") {
+        const title = String(call.args.title ?? "").trim();
+        const date =
+          typeof call.args.date === "string" ? call.args.date : undefined;
+        const res = deleteFutureEvent(title, date);
+        latestStateRef.current = res.snapshot;
+        return {
+          ok: res.ok,
+          deletedEvent: res.deletedEvent ?? null,
+          message: res.ok
+            ? `Cancelled ${res.deletedEvent?.title}.`
+            : `No matching upcoming event found for "${title}".`,
+        };
+      }
+
       return { ok: false, error: `Unknown tool: ${call.name}` };
     },
     [
+      addFutureEvent,
+      addTask,
       applyNoStudy,
+      deleteAllTasksExcept,
+      deleteFutureEvent,
+      deleteTask,
+      getDayHistory,
+      getLatestState,
+      getUpcomingEvents,
+      rescheduleCollege,
       scheduleFreeTimeActivity,
-      state.settings.bedtime,
-      todaySchedule.libraryWindowMinutes,
+      skipCollegeToday,
+      updateTask,
     ],
   );
 
-  // Fallback speak helper (only used when Live isn't active)
+  useEffect(() => {
+    handleLiveToolCallRef.current = handleLiveToolCall;
+  }, [handleLiveToolCall]);
+
+  // Robotic speechSynthesis only runs if user explicitly enabled fallback mode.
   const startFallbackListeningRef = useRef<() => void>(() => {});
   const speakFallback = useCallback(
     (text: string, resumeMic = false) => {
       stopFallbackListening();
       setReplyText(text);
 
-      if (mutedRef.current) {
+      if (!fallbackEnabledRef.current || mutedRef.current) {
         setSpeaking(false);
         speakingRef.current = false;
-        if (resumeMic && speechSupported) {
+        if (resumeMic && fallbackEnabledRef.current && speechSupported) {
           window.setTimeout(() => startFallbackListeningRef.current(), 250);
         }
         return;
@@ -256,7 +505,7 @@ export function UnityVoiceHome() {
         () => {
           speakingRef.current = false;
           setSpeaking(false);
-          if (resumeMic && speechSupported) {
+          if (resumeMic && fallbackEnabledRef.current && speechSupported) {
             window.setTimeout(() => {
               if (!speakingRef.current) startFallbackListeningRef.current();
             }, 300);
@@ -268,7 +517,7 @@ export function UnityVoiceHome() {
     [speechSupported, stopFallbackListening],
   );
 
-  // Existing /api/ai-plan + Hinglish command fallback handler
+  // Text / fallback command handler updating internal state silently
   const handleNaturalCommand = useCallback(
     async (raw: string) => {
       const clean = raw.trim();
@@ -279,92 +528,159 @@ export function UnityVoiceHome() {
       const useHinglish = isHinglishText(clean) || langRef.current === "hi-IN";
 
       if (awaitingRef.current) {
-        const mins = freeMinutesRef.current || Math.max(20, todaySchedule.libraryWindowMinutes);
+        const mins =
+          freeMinutesRef.current ||
+          Math.max(20, todaySchedule.libraryWindowMinutes);
         const confirmMsg = scheduleFreeTimeActivity(clean, mins);
+        latestStateRef.current = getLatestState();
         const reply = useHinglish
-          ? `Bahut badhiya sir. Maine ${mins} minutes "${clean}" ke liye set kar diye hain. Sleep lock safe hai.`
+          ? `Bahut badhiya sir. Maine ${mins} minutes "${clean}" ke liye set kar diye hain.`
           : confirmMsg;
         setAwaitingFreeTime(false);
-        setActivePanel("schedule");
         speakFallback(reply, false);
+        return;
+      }
+
+      if (isFuturePlanQueryIntent(clean)) {
+        const filter = /\b(kal|tomorrow)\b/i.test(clean)
+          ? "tomorrow"
+          : /\b(parso)\b/i.test(clean)
+            ? "parso"
+            : undefined;
+        const res = getUpcomingEvents(filter);
+        if (res.events.length === 0) {
+          speakFallback(
+            useHinglish
+              ? filter
+                ? "Abhi us din ke liye koi special event saved nahi hai sir."
+                : "Abhi koi upcoming event saved nahi hai sir."
+              : filter
+                ? "Nothing special is saved for that day yet."
+                : "You have no upcoming events saved yet.",
+            false,
+          );
+          return;
+        }
+        const summary = res.events
+          .slice(0, 4)
+          .map(
+            (ev) =>
+              `${ev.date}: ${ev.title}${ev.time ? ` (${ev.time})` : ""}`,
+          )
+          .join(", ");
+        speakFallback(
+          useHinglish
+            ? `Aapke saved plans: ${summary}.`
+            : `Your upcoming plans: ${summary}.`,
+          false,
+        );
+        return;
+      }
+
+      const historyQuery = isHistoryQueryIntent(clean);
+      if (historyQuery) {
+        const res = getDayHistory(historyQuery);
+        if (!res.found || !res.snapshot) {
+          speakFallback(
+            useHinglish
+              ? `${res.date} ka koi saved history record abhi nahi mila sir.`
+              : `I don't have a saved history snapshot for ${res.date} yet.`,
+            false,
+          );
+          return;
+        }
+        const s = res.snapshot;
+        const parts: string[] = [];
+        if (s.completedTasks.length > 0) {
+          parts.push(`done: ${s.completedTasks.slice(0, 4).join(", ")}`);
+        }
+        if (s.skippedOrShiftedTasks.length > 0) {
+          parts.push(`skipped/shifted: ${s.skippedOrShiftedTasks.slice(0, 3).join(", ")}`);
+        }
+        if (s.remainingTimeActivities.length > 0) {
+          parts.push(`free time: ${s.remainingTimeActivities.slice(0, 2).join(", ")}`);
+        }
+        const summary =
+          parts.length > 0
+            ? useHinglish
+              ? `${res.date} ko — ${parts.join(" | ")}. 8h sleep lock safe tha.`
+              : `On ${res.date} — ${parts.join(" | ")}. 8h sleep lock was protected.`
+            : useHinglish
+              ? `${res.date} ko ek calm din raha, 8h sleep lock protected tha.`
+              : `On ${res.date}, you kept a calm day with your 8h sleep lock protected.`;
+        speakFallback(summary, false);
+        return;
+      }
+
+      if (isSkipCollegeIntent(clean)) {
+        const res = skipCollegeToday();
+        latestStateRef.current = res.snapshot;
+        speakFallback(
+          useHinglish
+            ? `College aaj ke plan se hata diya hai sir. Sirf 8-hour sleep lock (${latestStateRef.current.settings.bedtime}) safe hai.`
+            : `College is removed from today's schedule. Only your 8-hour sleep lock (${latestStateRef.current.settings.bedtime}) stays protected.`,
+          false,
+        );
         return;
       }
 
       if (isNoStudyIntent(clean)) {
         const res = applyNoStudy(clean, useHinglish);
+        latestStateRef.current = getLatestState();
         setAwaitingFreeTime(true);
         setFreeMinutesOpen(res.freeMinutes);
-        setActivePanel("sunday");
         speakFallback(res.question, true);
         return;
       }
 
-      const reveal = detectRevealPanel(clean);
-      if (reveal === "hide") {
-        setActivePanel("none");
-        speakFallback(
-          useHinglish
-            ? "Screen saaf kar di hai sir. Zaroorat ho toh boliyega."
-            : "Screen cleared, sir. I'm right here whenever you need me.",
-          false,
-        );
-        return;
+      const deleteQuery = isTaskDeleteIntent(clean);
+      if (deleteQuery) {
+        const fresh = getLatestState();
+        const combined = [
+          ...(fresh.latestPlan?.tomorrowPlan ?? []),
+          ...(fresh.latestPlan?.sundayQueue ?? []),
+        ];
+        const target = matchTaskByName(combined, deleteQuery);
+        if (target) {
+          const res = deleteTask(target.id);
+          latestStateRef.current = res.snapshot;
+          speakFallback(
+            useHinglish
+              ? `"${target.title}" hata diya hai sir.`
+              : `Removed "${target.title}" from your plan.`,
+            false,
+          );
+          return;
+        }
       }
-      if (reveal === "all") {
-        setActivePanel("all");
-        speakFallback(
-          useHinglish
-            ? "Aapka schedule, syllabus aur Sunday queue sab open hai."
-            : "Showing your full schedule, syllabus, and Sunday queue.",
-          false,
-        );
-        return;
-      }
-      if (reveal === "schedule") {
-        setActivePanel("schedule");
-        const count = todaySchedule.blocks.filter((b) => !b.offToday).length;
-        speakFallback(
-          useHinglish
-            ? `Yeh raha aaj ka ${count}-block plan. 8-hour sleep lock ${state.settings.bedtime} par safe hai.`
-            : `Here is today's ${count}-block plan. Your 8-hour sleep stays locked at ${state.settings.bedtime}.`,
-          false,
-        );
-        return;
-      }
-      if (reveal === "syllabus") {
-        setActivePanel("syllabus");
-        const total = state.subjects.reduce((s, sub) => s + sub.topics.length, 0);
-        const done = state.subjects.reduce(
-          (s, sub) => s + sub.topics.filter((t) => t.completed).length,
-          0,
-        );
-        speakFallback(
-          useHinglish
-            ? `${total} mein se ${done} topics complete ho chuke hain. Yeh rahi aapki syllabus progress.`
-            : `You have completed ${done} of ${total} syllabus topics. Here is your progress across all three tracks.`,
-          false,
-        );
-        return;
-      }
-      if (reveal === "sunday") {
-        setActivePanel("sunday");
-        const qCount = state.latestPlan?.sundayQueue.length ?? 0;
-        speakFallback(
-          useHinglish
-            ? qCount > 0
-              ? `Sunday queue mein ${qCount} task${qCount === 1 ? "" : "s"} pending hain.`
-              : "Sunday queue abhi bilkul clear hai sir."
-            : qCount > 0
-              ? `You have ${qCount} task${qCount === 1 ? "" : "s"} parked in your Sunday Queue.`
-              : "Your Sunday Queue is completely clear right now.",
-          false,
-        );
-        return;
+
+      const updateQuery = isTaskUpdateIntent(clean);
+      if (updateQuery) {
+        const fresh = getLatestState();
+        const combined = [
+          ...(fresh.latestPlan?.tomorrowPlan ?? []),
+          ...(fresh.latestPlan?.sundayQueue ?? []),
+        ];
+        const target = matchTaskByName(combined, updateQuery.target);
+        if (target) {
+          const res = updateTask(target.id, {
+            durationMinutes: updateQuery.newMinutes,
+            slotLabel: updateQuery.newTime,
+          });
+          latestStateRef.current = res.snapshot;
+          speakFallback(
+            useHinglish
+              ? `"${target.title}" update kar diya hai sir.`
+              : `Updated "${target.title}".`,
+            false,
+          );
+          return;
+        }
       }
 
       if (isDisruptionIntent(clean)) {
         const res = applyDisruption(clean, false);
-        setActivePanel("sunday");
+        latestStateRef.current = getLatestState();
         speakFallback(
           useHinglish
             ? `Samajh gayi sir. ${res.movedToSunday.length} task Sunday par shift kar diye hain, aur 8h sleep lock bilkul safe hai.`
@@ -381,11 +697,12 @@ export function UnityVoiceHome() {
             : "Updating your plan internally while protecting 8 hours of sleep…",
         );
         const plan = await replanWithAI({
-          targetDate: activeDayMode === "sunday" ? todayKey : getDateKeyOffset(todayKey, 1),
+          targetDate:
+            activeDayMode === "sunday" ? todayKey : getDateKeyOffset(todayKey, 1),
           todayNote: clean,
         });
         if (plan) {
-          setActivePanel("schedule");
+          latestStateRef.current = getLatestState();
           speakFallback(plan.coachNote, false);
         }
         return;
@@ -394,10 +711,8 @@ export function UnityVoiceHome() {
       if (isConfirmIntent(clean)) {
         speakFallback(
           useHinglish
-            ? "Theek hai sir, sab set hai. Shanti se aage badhiye."
-            : isMorningNow()
-              ? "Confirmed, sir. Stay calm and focused today."
-              : "All set, sir. Your 8-hour sleep stays protected.",
+            ? "Theek hai sir, sab save hai. Zaroorat ho toh bas boliyega."
+            : "All set, sir. Everything is saved calmly in the background.",
           false,
         );
         return;
@@ -407,30 +722,45 @@ export function UnityVoiceHome() {
       const isReading = /book|read|chapter|pages|novel|kitab|kitaab/i.test(clean);
       const isPhil = /phil|logic|kant|vedanta|ethics|nyaya|indian|western/i.test(clean);
       const isGov = /quant|ssc|rrb|gk|polity|reasoning|english/i.test(clean);
-      const track = isReading ? "reading" : isPhil ? "philosophy" : isGov ? "gov" : "cse";
+      const track = isReading
+        ? "reading"
+        : isPhil
+          ? "philosophy"
+          : isGov
+            ? "gov"
+            : "cse";
 
-      addManualLibraryTask(clean, mins, track);
+      addTask({
+        title: clean,
+        durationMinutes: mins,
+        track,
+        slotLabel: "Added via Unity",
+        reason: "Confirmed in your Unity briefing.",
+      });
+      latestStateRef.current = getLatestState();
       speakFallback(
         useHinglish
-          ? `"${clean}" (${mins}m) aaj ke plan mein add kar diya hai. "Aaj ka plan" bolke dekh sakte hain.`
-          : `Added ${clean} for ${mins} minutes to today's plan. Ask "show my schedule" anytime to view it.`,
+          ? `"${clean}" (${mins}m) aaj ke plan mein save kar diya hai.`
+          : `Saved "${clean}" (${mins}m) inside today's plan.`,
         false,
       );
     },
     [
       activeDayMode,
-      addManualLibraryTask,
+      addTask,
       applyDisruption,
       applyNoStudy,
+      deleteTask,
+      getDayHistory,
+      getLatestState,
+      getUpcomingEvents,
       replanWithAI,
       scheduleFreeTimeActivity,
+      skipCollegeToday,
       speakFallback,
-      state.latestPlan?.sundayQueue.length,
-      state.settings.bedtime,
-      state.subjects,
       todayKey,
-      todaySchedule.blocks,
       todaySchedule.libraryWindowMinutes,
+      updateTask,
     ],
   );
 
@@ -438,7 +768,9 @@ export function UnityVoiceHome() {
     setErrorText(null);
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
-      setErrorText("Voice input isn't supported in this browser — type your request below.");
+      setErrorText(
+        "Voice input isn't supported in this browser — type your request below.",
+      );
       return;
     }
 
@@ -467,7 +799,9 @@ export function UnityVoiceHome() {
 
       rec.onerror = (ev) => {
         if (ev.error === "not-allowed" || ev.error === "service-not-allowed") {
-          setErrorText("Microphone access is blocked — allow mic permission or type below.");
+          setErrorText(
+            "Microphone access is blocked — allow mic permission or type below.",
+          );
         } else if (ev.error !== "no-speech" && ev.error !== "aborted") {
           setErrorText("Didn't catch that — tap the orb to try again.");
         }
@@ -496,100 +830,119 @@ export function UnityVoiceHome() {
     startFallbackListeningRef.current = startFallbackListening;
   }, [startFallbackListening]);
 
-  // Primary Orb Action: start true real-time Gemini Live voice session (with graceful fallback)
+  // Primary Orb Action: true real-time Gemini Live voice session (no silent robotic fallback)
   const startGeminiLiveSession = useCallback(async () => {
     setErrorText(null);
-    setFallbackStatus(null);
+    setLiveError(null);
     stopFallbackListening();
     stopUnitySpeech();
+    setLiveSessionActive(true);
     setLiveState("connecting");
     setLiveModeActive(true);
     setReplyText("Connecting to Unity Live…");
 
-    const studyTaskCount = (state.latestPlan?.tomorrowPlan ?? []).filter(
-      (t) => !t.completed,
-    ).length;
+    const client = new UnityGeminiLiveClient({
+      onStateChange: (next) => {
+        setLiveState(next);
+        if (next === "listening") {
+          setReplyText("Listening — boliye sir.");
+        } else if (next === "idle") {
+          setLiveSessionActive(false);
+          setLiveModeActive(false);
+          setAudioLevel(0);
+        }
+      },
+      onAudioLevel: (lvl) => setAudioLevel(lvl),
+      onUserTranscript: (text) => setLiveTranscript(text),
+      onUnityTranscript: (text) => {
+        setLiveTranscript("");
+        setReplyText(text);
+      },
+      onToolCall: (call) => handleLiveToolCallRef.current(call),
+      onError: (reason) => {
+        console.error("[Unity Voice Orb] Gemini Live error:", reason);
+        endLiveSession();
+        setLiveState("error");
+        setLiveError(reason);
+        setReplyText("Gemini Live disconnected — see error below.");
+      },
+    });
+    client.prepareAudioContexts();
+    liveClientRef.current = client;
+
+    const freshState = getLatestState();
+    const todayTasks = freshState.latestPlan?.tomorrowPlan ?? [];
+    const studyTaskCount = todayTasks.filter((t) => !t.completed).length;
+    const todayTasksSummary = todayTasks
+      .slice(0, 12)
+      .map((t) => `${t.title} (${t.durationMinutes}m${t.completed ? ", done" : ""})`)
+      .join(", ");
+    const allEvents = freshState.upcomingEvents ?? [];
+    const todayEventsSummary = allEvents
+      .filter((ev) => ev.date === todayKeyRef.current)
+      .map((ev) => `${ev.title}${ev.time ? ` at ${ev.time}` : ""} (${ev.type})`)
+      .join(", ");
+    const upcomingEventsSummary = allEvents
+      .filter((ev) => ev.date > todayKeyRef.current)
+      .slice(0, 8)
+      .map((ev) => `${ev.date}: ${ev.title}${ev.time ? ` at ${ev.time}` : ""} (${ev.type})`)
+      .join(", ");
 
     try {
       const res = await fetch("/api/unity/live-token", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
+          todayDate: todayKeyRef.current,
           activeBlock: activeBlock
             ? `${activeBlock.title} (${activeBlock.startTime}–${activeBlock.endTime})`
             : activeDayMode === "sunday"
               ? "Sunday Open Day"
               : "Rest & Transition",
           minutesUntilSleep,
-          bedtime: state.settings.bedtime,
+          bedtime: freshState.settings.bedtime,
           libraryWindowMinutes: todaySchedule.libraryWindowMinutes,
           studyTaskCount,
-          sundayCount: state.latestPlan?.sundayQueue.length ?? 0,
+          todayTasksSummary,
+          todayEventsSummary,
+          upcomingEventsSummary,
+          sundayCount: freshState.latestPlan?.sundayQueue.length ?? 0,
           unityLanguage: unityLang,
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         available?: boolean;
         token?: string;
         model?: string;
+        status?: number;
         reason?: string;
       };
 
       if (!res.ok || !data.available || !data.token || !data.model) {
-        throw new Error(
-          data.reason || "Gemini Live is unavailable for this key/quota.",
-        );
+        const msg = `HTTP ${res.status}: ${data.reason || "Gemini Live token unavailable."}`;
+        console.error("[Unity Voice Orb] /api/unity/live-token failed:", msg);
+        throw new Error(msg);
       }
 
-      const client = new UnityGeminiLiveClient({
-        onStateChange: (next) => {
-          setLiveState(next);
-          if (next === "idle") {
-            setLiveModeActive(false);
-            setAudioLevel(0);
-          }
-        },
-        onAudioLevel: (lvl) => setAudioLevel(lvl),
-        onUserTranscript: (text) => setLiveTranscript(text),
-        onUnityTranscript: (text) => {
-          setLiveTranscript("");
-          setReplyText(text);
-        },
-        onToolCall: handleLiveToolCall,
-        onFallbackNeeded: (reason) => {
-          endLiveSession();
-          setFallbackStatus(`Live audio unavailable — using fallback mode (${reason.slice(0, 70)})`);
-          setReplyText("Live mode unavailable — aap yahan bol ya type kar sakte hain.");
-        },
-      });
-
-      liveClientRef.current = client;
+      if (liveClientRef.current !== client) return;
       await client.connect(data.token, data.model);
     } catch (err) {
+      const exactReason =
+        err instanceof Error ? err.message : "Could not connect to Gemini Live.";
+      console.error("[Unity Voice Orb] Live session failed:", exactReason);
       endLiveSession();
-      const shortReason =
-        err instanceof Error ? err.message : "Live voice unavailable";
-      setFallbackStatus(`Live audio unavailable — using fallback mode.`);
-      setReplyText("Fallback voice active — tap orb or type below.");
-      // Automatically engage browser SpeechRecognition fallback seamlessly
-      if (speechSupported) {
-        startFallbackListening();
-      } else {
-        setErrorText(shortReason.slice(0, 120));
-      }
+      setLiveState("error");
+      setLiveError(exactReason);
+      setReplyText("Could not start Gemini Live HD voice.");
     }
   }, [
     activeBlock,
     activeDayMode,
     endLiveSession,
-    handleLiveToolCall,
+    getLatestState,
     minutesUntilSleep,
-    speechSupported,
-    startFallbackListening,
-    state.latestPlan?.sundayQueue.length,
-    state.latestPlan?.tomorrowPlan,
-    state.settings.bedtime,
+    setLiveSessionActive,
     stopFallbackListening,
     todaySchedule.libraryWindowMinutes,
     unityLang,
@@ -597,7 +950,6 @@ export function UnityVoiceHome() {
 
   const handleOrbClick = () => {
     if (liveModeActive) {
-      // Toggle mute quickly while connected, or end via the End button
       const nextMuted = !liveMuted;
       setLiveMuted(nextMuted);
       liveClientRef.current?.setMuted(nextMuted);
@@ -605,6 +957,10 @@ export function UnityVoiceHome() {
     }
     if (listening) {
       stopFallbackListening();
+      return;
+    }
+    if (fallbackVoiceEnabled) {
+      startFallbackListening();
       return;
     }
     void startGeminiLiveSession();
@@ -619,8 +975,6 @@ export function UnityVoiceHome() {
   };
 
   const isMuted = state.settings.unityVoiceMuted;
-  const sundayQueue = state.latestPlan?.sundayQueue ?? [];
-  const activePlanTasks = state.latestPlan?.tomorrowPlan ?? [];
 
   const visualActive = liveModeActive
     ? liveState === "speaking" || liveState === "listening"
@@ -637,487 +991,291 @@ export function UnityVoiceHome() {
   }
 
   return (
-    <div className="space-y-6">
-      {/* Minimal AI-First Centerpiece */}
-      <section className="relative flex min-h-[460px] flex-col items-center justify-center px-2 py-8 text-center sm:py-12">
-        {/* Soft background glow */}
-        <div className="pointer-events-none absolute inset-0 overflow-hidden">
-          <div className="absolute left-1/2 top-1/2 h-80 w-80 -translate-x-1/2 -translate-y-1/2 rounded-full bg-teal-500/10 blur-3xl" />
-          <div className="absolute left-1/2 top-1/2 h-56 w-56 -translate-x-1/2 -translate-y-1/2 rounded-full bg-indigo-500/12 blur-3xl" />
-        </div>
+    <section className="relative flex min-h-[480px] flex-col items-center justify-center px-2 py-10 text-center sm:py-14">
+      {/* Soft calm ambient glow */}
+      <div className="pointer-events-none absolute inset-0 overflow-hidden">
+        <div className="absolute left-1/2 top-1/2 h-80 w-80 -translate-x-1/2 -translate-y-1/2 rounded-full bg-teal-500/10 blur-3xl" />
+        <div className="absolute left-1/2 top-1/2 h-56 w-56 -translate-x-1/2 -translate-y-1/2 rounded-full bg-indigo-500/12 blur-3xl" />
+      </div>
 
-        {/* Compact Status Pills: Active Block + Time Left Before 8h Sleep Lock */}
-        <div className="relative flex flex-wrap items-center justify-center gap-2">
-          <span className="inline-flex items-center gap-2 rounded-full border border-teal-400/25 bg-teal-500/10 px-3.5 py-1.5 text-xs font-medium text-teal-100">
-            <span className="h-2 w-2 rounded-full bg-teal-300" />
-            {activeBlock
-              ? `${activeBlock.title} · ${activeBlock.startTime}–${activeBlock.endTime}`
-              : activeDayMode === "sunday"
-                ? "Sunday Open Day"
-                : "Rest & Transition"}
+      {/* Compact Status Pills: Active Block + Strict 8h Sleep Lock Countdown */}
+      <div className="relative flex flex-wrap items-center justify-center gap-2">
+        <span className="inline-flex items-center gap-2 rounded-full border border-teal-400/25 bg-teal-500/10 px-3.5 py-1.5 text-xs font-medium text-teal-100">
+          <span className="h-2 w-2 rounded-full bg-teal-300" />
+          {activeBlock
+            ? `${activeBlock.title} · ${activeBlock.startTime}–${activeBlock.endTime}`
+            : activeDayMode === "sunday"
+              ? "Sunday Open Day"
+              : "Rest & Transition"}
+        </span>
+
+        <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/25 bg-indigo-500/10 px-3.5 py-1.5 text-xs font-medium text-indigo-100">
+          <Lock className="h-3 w-3 text-indigo-300" />
+          <span className="font-mono">{formatDuration(minutesUntilSleep)}</span>
+          <span className="text-indigo-200/75">
+            before {state.settings.bedtime} sleep lock
           </span>
+        </span>
 
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-indigo-400/25 bg-indigo-500/10 px-3.5 py-1.5 text-xs font-medium text-indigo-100">
-            <Lock className="h-3 w-3 text-indigo-300" />
-            <span className="font-mono">{formatDuration(minutesUntilSleep)}</span>
-            <span className="text-indigo-200/75">
-              before {state.settings.bedtime} sleep lock
-            </span>
+        {liveModeActive && liveState !== "connecting" && (
+          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
+            <span className="h-1.5 w-1.5 rounded-full bg-emerald-300 animate-pulse" />
+            Gemini Live HD
           </span>
+        )}
+      </div>
 
-          {liveModeActive && liveState !== "connecting" && (
-            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-medium text-emerald-200">
-              <span className="h-1.5 w-1.5 rounded-full bg-emerald-300 animate-pulse" />
-              Gemini Live HD
-            </span>
+      {/* Volume-Reactive Breathing Voice Orb */}
+      <div className="relative my-10 flex items-center justify-center">
+        <span
+          aria-hidden="true"
+          style={{ transform: `scale(${haloScale})` }}
+          className={`absolute h-44 w-44 rounded-full border transition-transform duration-100 ease-out ${
+            liveState === "listening" || listening
+              ? "border-amber-300/40 bg-amber-400/8"
+              : liveState === "speaking" || speaking
+                ? "border-teal-300/45 bg-teal-400/12"
+                : "border-teal-400/15 bg-teal-500/[0.03]"
+          }`}
+        />
+        <span
+          aria-hidden="true"
+          style={{ transform: `scale(${orbScale * 1.08})` }}
+          className={`absolute h-36 w-36 rounded-full transition-transform duration-75 ease-out ${
+            liveState === "listening" || listening
+              ? "bg-amber-400/15 blur-md"
+              : liveState === "speaking" || speaking
+                ? "bg-teal-400/25 blur-md"
+                : "bg-indigo-400/10 blur-sm"
+          }`}
+        />
+
+        <button
+          type="button"
+          onClick={handleOrbClick}
+          aria-label={
+            liveModeActive
+              ? liveMuted
+                ? "Unmute microphone"
+                : "Mute microphone"
+              : listening
+                ? "Stop listening"
+                : "Start Gemini Live voice session"
+          }
+          style={{ transform: `scale(${orbScale})` }}
+          className={`relative flex h-32 w-32 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-full border shadow-2xl transition-all duration-100 ease-out active:scale-[0.97] ${
+            liveState === "connecting" || aiLoading
+              ? "border-teal-300/40 bg-gradient-to-br from-indigo-500/25 via-teal-500/20 to-slate-900/90 text-teal-100"
+              : liveModeActive && liveMuted
+                ? "border-slate-600 bg-slate-900/90 text-slate-300"
+                : liveState === "listening" || listening
+                  ? "border-amber-200/65 bg-gradient-to-br from-amber-400/30 via-teal-500/25 to-indigo-500/30 text-amber-50"
+                  : liveState === "speaking" || speaking
+                    ? "border-teal-200/70 bg-gradient-to-br from-teal-400/35 via-indigo-500/25 to-slate-900/80 text-teal-50"
+                    : "border-teal-300/35 bg-gradient-to-br from-teal-500/20 via-indigo-500/20 to-slate-900/90 text-slate-50"
+          }`}
+        >
+          {liveState === "connecting" || aiLoading ? (
+            <Loader2 className="h-8 w-8 animate-spin text-teal-200" />
+          ) : liveModeActive && liveMuted ? (
+            <MicOff className="h-8 w-8 text-slate-400" />
+          ) : liveState === "listening" || listening ? (
+            <Mic className="h-8 w-8 text-amber-100" />
+          ) : liveState === "speaking" || speaking ? (
+            <Sparkles className="h-8 w-8 animate-pulse text-teal-200" />
+          ) : (
+            <Mic className="h-8 w-8 text-teal-200" />
           )}
-        </div>
+          <span className="text-[11px] font-medium tracking-wide uppercase opacity-90">
+            {liveState === "connecting"
+              ? "Connecting"
+              : aiLoading
+                ? "Thinking"
+                : liveModeActive && liveMuted
+                  ? "Muted"
+                  : liveState === "listening" || listening
+                    ? "Listening"
+                    : liveState === "speaking" || speaking
+                      ? "Speaking"
+                      : "Talk"}
+          </span>
+        </button>
+      </div>
 
-        {/* Calm Breathing Voice Orb reacting to real audio volume */}
-        <div className="relative my-9 flex items-center justify-center">
-          <span
-            aria-hidden="true"
-            style={{ transform: `scale(${haloScale})` }}
-            className={`absolute h-44 w-44 rounded-full border transition-transform duration-100 ease-out ${
-              liveState === "listening" || listening
-                ? "border-amber-300/40 bg-amber-400/8"
-                : liveState === "speaking" || speaking
-                  ? "border-teal-300/45 bg-teal-400/12"
-                  : "border-teal-400/15 bg-teal-500/[0.03]"
-            }`}
-          />
-          <span
-            aria-hidden="true"
-            style={{ transform: `scale(${orbScale * 1.08})` }}
-            className={`absolute h-36 w-36 rounded-full transition-transform duration-75 ease-out ${
-              liveState === "listening" || listening
-                ? "bg-amber-400/15 blur-md"
-                : liveState === "speaking" || speaking
-                  ? "bg-teal-400/25 blur-md"
-                  : "bg-indigo-400/10 blur-sm"
-            }`}
-          />
-
+      {/* Tiny Live Mute / End controls */}
+      {liveModeActive && (
+        <div className="relative mb-5 flex items-center justify-center gap-2">
           <button
             type="button"
-            onClick={handleOrbClick}
-            aria-label={
-              liveModeActive
-                ? liveMuted
-                  ? "Unmute microphone"
-                  : "Mute microphone"
-                : listening
-                  ? "Stop listening"
-                  : "Start Gemini Live voice session"
-            }
-            style={{ transform: `scale(${orbScale})` }}
-            className={`relative flex h-32 w-32 cursor-pointer flex-col items-center justify-center gap-1.5 rounded-full border shadow-2xl transition-all duration-100 ease-out active:scale-[0.97] ${
-              liveState === "connecting" || aiLoading
-                ? "border-teal-300/40 bg-gradient-to-br from-indigo-500/25 via-teal-500/20 to-slate-900/90 text-teal-100"
-                : liveModeActive && liveMuted
-                  ? "border-slate-600 bg-slate-900/90 text-slate-300"
-                  : liveState === "listening" || listening
-                    ? "border-amber-200/65 bg-gradient-to-br from-amber-400/30 via-teal-500/25 to-indigo-500/30 text-amber-50"
-                    : liveState === "speaking" || speaking
-                      ? "border-teal-200/70 bg-gradient-to-br from-teal-400/35 via-indigo-500/25 to-slate-900/80 text-teal-50"
-                      : "border-teal-300/35 bg-gradient-to-br from-teal-500/20 via-indigo-500/20 to-slate-900/90 text-slate-50"
-            }`}
+            onClick={() => {
+              const next = !liveMuted;
+              setLiveMuted(next);
+              liveClientRef.current?.setMuted(next);
+            }}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900/80 px-3 py-1 text-xs font-medium text-slate-200 transition hover:border-teal-400/50"
           >
-            {liveState === "connecting" || aiLoading ? (
-              <Loader2 className="h-8 w-8 animate-spin text-teal-200" />
-            ) : liveModeActive && liveMuted ? (
-              <MicOff className="h-8 w-8 text-slate-400" />
-            ) : liveState === "listening" || listening ? (
-              <Mic className="h-8 w-8 text-amber-100" />
-            ) : liveState === "speaking" || speaking ? (
-              <Sparkles className="h-8 w-8 animate-pulse text-teal-200" />
+            {liveMuted ? (
+              <MicOff className="h-3.5 w-3.5" />
             ) : (
-              <Mic className="h-8 w-8 text-teal-200" />
+              <Mic className="h-3.5 w-3.5 text-teal-300" />
             )}
-            <span className="text-[11px] font-medium tracking-wide uppercase opacity-90">
-              {liveState === "connecting"
-                ? "Connecting"
-                : aiLoading
-                  ? "Thinking"
-                  : liveModeActive && liveMuted
-                    ? "Muted"
-                    : liveState === "listening" || listening
-                      ? "Listening"
-                      : liveState === "speaking" || speaking
-                        ? "Speaking"
-                        : "Talk"}
-            </span>
+            {liveMuted ? "Unmute" : "Mute"}
+          </button>
+          <button
+            type="button"
+            onClick={endLiveSession}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-rose-400/35 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-100 transition hover:bg-rose-500/25"
+          >
+            <PhoneOff className="h-3.5 w-3.5" />
+            End
           </button>
         </div>
+      )}
 
-        {/* Tiny Live session Mute / End controls */}
-        {liveModeActive && (
-          <div className="relative mb-5 flex items-center justify-center gap-2">
+      {/* Calm Spoken / Transcript Response */}
+      <div className="relative max-w-lg space-y-2">
+        <p className="text-base font-medium leading-relaxed text-slate-100 sm:text-lg">
+          {liveTranscript ? (
+            <span className="text-amber-100/95">&ldquo;{liveTranscript}&rdquo;</span>
+          ) : (
+            replyText
+          )}
+        </p>
+
+        {liveError && (
+          <div className="mx-auto mt-2 max-w-md rounded-2xl border border-rose-400/35 bg-rose-500/10 px-3.5 py-2 text-left text-xs text-rose-100">
+            <div className="flex items-start gap-2">
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-300" />
+              <span className="break-words font-mono text-[11px] leading-relaxed">
+                {liveError}
+              </span>
+            </div>
+          </div>
+        )}
+
+        {errorText && (
+          <p className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/25 bg-rose-500/10 px-3 py-1 text-xs text-rose-200">
+            <AlertCircle className="h-3.5 w-3.5" />
+            {errorText}
+          </p>
+        )}
+
+        <div className="pt-1 flex items-center justify-center">
+          <button
+            type="button"
+            onClick={() => {
+              setFallbackVoiceEnabled((prev) => {
+                const next = !prev;
+                if (next) {
+                  endLiveSession();
+                  setLiveError(null);
+                } else {
+                  stopFallbackListening();
+                  stopUnitySpeech();
+                }
+                return next;
+              });
+            }}
+            className={`cursor-pointer rounded-full border px-3 py-1 text-[11px] font-medium transition ${
+              fallbackVoiceEnabled
+                ? "border-amber-300/45 bg-amber-500/15 text-amber-100"
+                : "border-slate-800 bg-slate-900/60 text-slate-400 hover:border-slate-700 hover:text-slate-200"
+            }`}
+          >
+            {fallbackVoiceEnabled
+              ? "Using fallback voice (Switch to Gemini Live)"
+              : "Use fallback voice"}
+          </button>
+        </div>
+      </div>
+
+      {/* Free-time quick reply chips after "no study today" */}
+      {awaitingFreeTime && (
+        <div className="relative mt-5 flex flex-wrap items-center justify-center gap-2">
+          {FREE_TIME_SUGGESTIONS.map((choice) => (
             <button
+              key={choice}
               type="button"
               onClick={() => {
-                const next = !liveMuted;
-                setLiveMuted(next);
-                liveClientRef.current?.setMuted(next);
+                const msg = scheduleFreeTimeActivity(
+                  choice,
+                  freeMinutesOpen ||
+                    Math.max(20, todaySchedule.libraryWindowMinutes),
+                );
+                latestStateRef.current = getLatestState();
+                setAwaitingFreeTime(false);
+                if (!liveModeActive) {
+                  speakFallback(msg, false);
+                } else {
+                  setReplyText(msg);
+                }
               }}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-slate-700 bg-slate-900/80 px-3 py-1 text-xs font-medium text-slate-200 transition hover:border-teal-400/50"
+              className="cursor-pointer rounded-full border border-teal-300/40 bg-teal-500/15 px-4 py-1.5 text-xs font-medium text-teal-100 transition hover:bg-teal-400/25"
             >
-              {liveMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5 text-teal-300" />}
-              {liveMuted ? "Unmute" : "Mute"}
+              {choice}
             </button>
-            <button
-              type="button"
-              onClick={endLiveSession}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-rose-400/35 bg-rose-500/15 px-3 py-1 text-xs font-medium text-rose-100 transition hover:bg-rose-500/25"
-            >
-              <PhoneOff className="h-3.5 w-3.5" />
-              End
-            </button>
-          </div>
-        )}
-
-        {/* Calm Spoken / Transcript Response */}
-        <div className="relative max-w-lg space-y-2">
-          <p className="text-base font-medium leading-relaxed text-slate-100 sm:text-lg">
-            {liveTranscript ? (
-              <span className="text-amber-100/95">&ldquo;{liveTranscript}&rdquo;</span>
-            ) : (
-              replyText
-            )}
-          </p>
-
-          {fallbackStatus && (
-            <p className="text-[11px] text-amber-200/80">{fallbackStatus}</p>
-          )}
-
-          {errorText && (
-            <p className="inline-flex items-center gap-1.5 rounded-full border border-rose-400/25 bg-rose-500/10 px-3 py-1 text-xs text-rose-200">
-              <AlertCircle className="h-3.5 w-3.5" />
-              {errorText}
-            </p>
-          )}
+          ))}
         </div>
+      )}
 
-        {/* Free-time quick reply chips when user said "no study today" */}
-        {awaitingFreeTime && (
-          <div className="relative mt-5 flex flex-wrap items-center justify-center gap-2">
-            {FREE_TIME_SUGGESTIONS.map((choice) => (
-              <button
-                key={choice}
-                type="button"
-                onClick={() => {
-                  const msg = scheduleFreeTimeActivity(
-                    choice,
-                    freeMinutesOpen || Math.max(20, todaySchedule.libraryWindowMinutes),
-                  );
-                  setAwaitingFreeTime(false);
-                  setActivePanel("schedule");
-                  if (!liveModeActive) {
-                    speakFallback(msg, false);
-                  } else {
-                    setReplyText(msg);
-                  }
-                }}
-                className="cursor-pointer rounded-full border border-teal-300/40 bg-teal-500/15 px-4 py-1.5 text-xs font-medium text-teal-100 transition hover:bg-teal-400/25"
-              >
-                {choice}
-              </button>
-            ))}
-          </div>
-        )}
-
-        {/* Minimal Type Fallback + Language Toggle */}
-        <form
-          onSubmit={handleTextSubmit}
-          className="relative mt-7 flex w-full max-w-md items-center gap-2 rounded-2xl border border-slate-800/90 bg-slate-950/60 p-1.5 shadow-inner focus-within:border-teal-400/45"
-        >
-          <input
-            type="text"
-            value={commandInput}
-            onChange={(e) => setCommandInput(e.target.value)}
-            placeholder='Speak or type (e.g., "aaj ka plan", "aaj padhai nahi")'
-            aria-label="Ask Unity by text"
-            className="flex-1 bg-transparent px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none sm:text-sm"
-          />
-          <button
-            type="button"
-            onClick={() =>
-              updateSettings({
-                unityLanguage: unityLang === "en-IN" ? "hi-IN" : "en-IN",
-              })
-            }
-            title="Switch voice locale (Indian English / Hindi-Hinglish)"
-            className="shrink-0 cursor-pointer rounded-lg border border-slate-700/80 bg-slate-900/80 px-2 py-1 text-[10px] font-mono font-semibold text-teal-200 transition hover:border-teal-400/50"
-          >
-            {unityLang === "en-IN" ? "EN-IN" : "HI-IN"}
-          </button>
-          <button
-            type="button"
-            onClick={toggleUnityVoiceMuted}
-            aria-label={isMuted ? "Unmute fallback voice" : "Mute fallback voice"}
-            title={isMuted ? "Fallback voice muted" : "Fallback voice enabled"}
-            className="cursor-pointer rounded-xl p-2 text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100"
-          >
-            {isMuted ? (
-              <VolumeX className="h-4 w-4 text-amber-300" />
-            ) : (
-              <Volume2 className="h-4 w-4 text-teal-300" />
-            )}
-          </button>
-          <button
-            type="submit"
-            disabled={!commandInput.trim() || aiLoading}
-            aria-label="Send command to Unity"
-            className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl bg-teal-400/25 text-teal-100 transition hover:bg-teal-400/35 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Send className="h-4 w-4" />
-          </button>
-        </form>
-
-        {/* Subtle Manual Backup Toggle */}
+      {/* Minimal quiet text input + language toggle */}
+      <form
+        onSubmit={handleTextSubmit}
+        className="relative mt-7 flex w-full max-w-md items-center gap-2 rounded-2xl border border-slate-800/90 bg-slate-950/60 p-1.5 shadow-inner focus-within:border-teal-400/45"
+      >
+        <input
+          type="text"
+          value={commandInput}
+          onChange={(e) => setCommandInput(e.target.value)}
+          placeholder='Speak or type (e.g., "aaj ka plan", "aaj padhai nahi")'
+          aria-label="Ask Unity by text"
+          className="flex-1 bg-transparent px-3 py-2 text-xs text-slate-100 placeholder:text-slate-500 focus:outline-none sm:text-sm"
+        />
         <button
           type="button"
           onClick={() =>
-            setActivePanel((prev) => (prev === "none" ? "all" : "none"))
+            updateSettings({
+              unityLanguage: unityLang === "en-IN" ? "hi-IN" : "en-IN",
+            })
           }
-          className="relative mt-5 inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-xs text-slate-400 transition hover:bg-slate-900/80 hover:text-slate-200"
+          title="Switch voice locale (Indian English / Hindi-Hinglish)"
+          className="shrink-0 cursor-pointer rounded-lg border border-slate-700/80 bg-slate-900/80 px-2 py-1 text-[10px] font-mono font-semibold text-teal-200 transition hover:border-teal-400/50"
         >
-          <span>{activePanel === "none" ? "Show all details" : "Hide details"}</span>
-          {activePanel === "none" ? (
-            <ChevronDown className="h-3.5 w-3.5" />
+          {unityLang === "en-IN" ? "EN-IN" : "HI-IN"}
+        </button>
+        <button
+          type="button"
+          onClick={toggleUnityVoiceMuted}
+          aria-label={isMuted ? "Unmute fallback voice" : "Mute fallback voice"}
+          title={isMuted ? "Fallback voice muted" : "Fallback voice enabled"}
+          className="cursor-pointer rounded-xl p-2 text-slate-400 transition hover:bg-slate-800/80 hover:text-slate-100"
+        >
+          {isMuted ? (
+            <VolumeX className="h-4 w-4 text-amber-300" />
           ) : (
-            <ChevronUp className="h-3.5 w-3.5" />
+            <Volume2 className="h-4 w-4 text-teal-300" />
           )}
         </button>
-      </section>
+        <button
+          type="submit"
+          disabled={!commandInput.trim() || aiLoading}
+          aria-label="Send command to Unity"
+          className="inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-xl bg-teal-400/25 text-teal-100 transition hover:bg-teal-400/35 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <Send className="h-4 w-4" />
+        </button>
+      </form>
 
-      {/* On-Demand Reveal Panels (Hidden by default!) */}
-      {activePanel !== "none" && (
-        <div className="space-y-5 border-t border-slate-800/80 pt-6">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { id: "schedule", label: "Schedule", icon: CalendarClock },
-                  { id: "syllabus", label: "Syllabus", icon: BookOpenCheck },
-                  { id: "sunday", label: `Sunday Queue (${sundayQueue.length})`, icon: Sun },
-                  { id: "all", label: "All", icon: Sparkles },
-                ] as const
-              ).map((tab) => {
-                const Icon = tab.icon;
-                const active = activePanel === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActivePanel(tab.id)}
-                    className={`inline-flex cursor-pointer items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium transition ${
-                      active
-                        ? "border-teal-400/35 bg-teal-500/15 text-teal-100"
-                        : "border-slate-800 bg-slate-900/60 text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    {tab.label}
-                  </button>
-                );
-              })}
-            </div>
-
-            <button
-              type="button"
-              onClick={() => setActivePanel("none")}
-              className="inline-flex cursor-pointer items-center gap-1 rounded-full border border-slate-800 px-2.5 py-1 text-xs text-slate-400 hover:text-slate-100"
-            >
-              <X className="h-3.5 w-3.5" />
-              Close
-            </button>
-          </div>
-
-          {(activePanel === "schedule" || activePanel === "all") && (
-            <div className="space-y-4 rounded-2xl border border-slate-800/90 bg-slate-900/55 p-4 sm:p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold text-slate-100">
-                    Today&apos;s Schedule
-                  </h2>
-                  <p className="text-xs text-slate-400">
-                    Library window: {todaySchedule.libraryStart}–{todaySchedule.libraryEnd} (
-                    {formatDuration(todaySchedule.libraryWindowMinutes)}) · Strict 8h sleep lock
-                  </p>
-                </div>
-                <Link
-                  href="/unity/check-in"
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/30 bg-amber-400/10 px-3 py-1.5 text-xs font-medium text-amber-100 hover:bg-amber-400/20"
-                >
-                  <MoonStar className="h-3.5 w-3.5" />
-                  Night Check-In
-                </Link>
-              </div>
-
-              <div className="grid gap-2 sm:grid-cols-2">
-                {todaySchedule.blocks.map((block) => {
-                  const done = Boolean(todayLog.completedBlocks[block.id]);
-                  const isCurrent = activeBlock?.id === block.id;
-                  return (
-                    <button
-                      key={block.id}
-                      type="button"
-                      disabled={block.offToday}
-                      onClick={() => toggleBlockComplete(block.id)}
-                      className={`flex cursor-pointer items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition ${
-                        block.offToday
-                          ? "border-slate-800/60 bg-slate-950/25 opacity-55 cursor-not-allowed"
-                          : isCurrent
-                            ? "border-teal-400/45 bg-teal-500/12"
-                            : done
-                              ? "border-slate-800 bg-slate-950/40 opacity-75"
-                              : "border-slate-800/90 bg-slate-950/50 hover:border-slate-700"
-                      }`}
-                    >
-                      <div className="flex min-w-0 items-center gap-2.5">
-                        <span
-                          className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border ${
-                            done
-                              ? "border-teal-200 bg-teal-400 text-slate-950"
-                              : "border-slate-600 text-transparent"
-                          }`}
-                        >
-                          <Check className="h-3 w-3 stroke-[3]" />
-                        </span>
-                        <span
-                          className={`truncate text-xs font-medium ${
-                            done ? "line-through text-slate-400" : "text-slate-100"
-                          }`}
-                        >
-                          {block.title}
-                        </span>
-                      </div>
-                      <span className="shrink-0 font-mono text-[11px] text-slate-400">
-                        {block.offToday
-                          ? "OFF"
-                          : `${block.startTime}–${block.endTime}`}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {activePlanTasks.length > 0 && (
-                <div className="space-y-2 border-t border-slate-800 pt-4">
-                  <p className="text-[11px] font-semibold tracking-wider text-emerald-300/90 uppercase">
-                    Active Library / Open Window Tasks
-                  </p>
-                  <PlanTaskList
-                    tasks={activePlanTasks}
-                    compact
-                    onToggleTask={togglePlannedTaskComplete}
-                  />
-                </div>
-              )}
-            </div>
-          )}
-
-          {(activePanel === "syllabus" || activePanel === "all") && (
-            <div className="space-y-4 rounded-2xl border border-slate-800/90 bg-slate-900/55 p-4 sm:p-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="text-sm font-semibold text-slate-100">
-                  Syllabus Progress
-                </h2>
-                <Link
-                  href="/unity/syllabus"
-                  className="text-xs font-medium text-emerald-300 hover:text-emerald-200"
-                >
-                  Open full Syllabus Tracker →
-                </Link>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-3">
-                {(["cse", "philosophy", "gov"] as TrackId[]).map((trackId) => {
-                  const subs = state.subjects.filter((s) => s.trackId === trackId);
-                  const total = subs.reduce((sum, s) => sum + s.topics.length, 0);
-                  const done = subs.reduce(
-                    (sum, s) => sum + s.topics.filter((t) => t.completed).length,
-                    0,
-                  );
-                  const pct = total > 0 ? Math.round((done / total) * 100) : 0;
-                  return (
-                    <div
-                      key={trackId}
-                      className="rounded-xl border border-slate-800 bg-slate-950/50 p-3.5 space-y-2"
-                    >
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-medium text-slate-100">
-                          {TRACK_META[trackId].shortLabel}
-                        </span>
-                        <span className="font-mono text-slate-400">
-                          {done}/{total}
-                        </span>
-                      </div>
-                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
-                        <div
-                          className={`h-full rounded-full ${TRACK_COLOR_BAR[trackId]}`}
-                          style={{ width: `${pct}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-
-          {(activePanel === "sunday" || activePanel === "all") && (
-            <div className="space-y-3 rounded-2xl border border-slate-800/90 bg-slate-900/55 p-4 sm:p-5">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="flex items-center gap-1.5 text-sm font-semibold text-slate-100">
-                  <Sun className="h-4 w-4 text-amber-300" />
-                  Sunday Queue ({sundayQueue.length})
-                </h2>
-                <span className="text-[11px] text-slate-400">
-                  Overflow parked safely so weekdays stay calm
-                </span>
-              </div>
-              <PlanTaskList
-                tasks={sundayQueue}
-                compact
-                onPromoteToTomorrow={moveSundayTaskToTomorrow}
-                emptyMessage="Nothing moved to Sunday yet — weekdays look calm and open."
-              />
-            </div>
-          )}
-
-          <div className="flex flex-wrap items-center justify-center gap-3 pt-1 text-xs text-slate-400">
-            <Link
-              href="/unity/check-in"
-              className="inline-flex items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/60 px-3 py-1.5 hover:text-slate-100"
-            >
-              <MoonStar className="h-3.5 w-3.5 text-amber-300" />
-              Night Check-In
-            </Link>
-            <Link
-              href="/unity/syllabus"
-              className="inline-flex items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/60 px-3 py-1.5 hover:text-slate-100"
-            >
-              <BookOpenCheck className="h-3.5 w-3.5 text-emerald-300" />
-              Syllabus
-            </Link>
-            <Link
-              href="/unity/insights"
-              className="inline-flex items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/60 px-3 py-1.5 hover:text-slate-100"
-            >
-              <LineChart className="h-3.5 w-3.5 text-teal-300" />
-              Insights
-            </Link>
-            <Link
-              href="/unity/settings"
-              className="inline-flex items-center gap-1.5 rounded-full border border-slate-800 bg-slate-900/60 px-3 py-1.5 hover:text-slate-100"
-            >
-              <Settings className="h-3.5 w-3.5 text-slate-300" />
-              Settings &amp; Lock
-            </Link>
-          </div>
-        </div>
-      )}
-    </div>
+      {/* Quiet settings shortcut for bedtime & Lock Unity */}
+      <div className="relative mt-5">
+        <Link
+          href="/unity/settings"
+          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] text-slate-500 transition hover:bg-slate-900/70 hover:text-slate-300"
+        >
+          <Settings className="h-3.5 w-3.5" />
+          <span>Settings &amp; Lock</span>
+        </Link>
+      </div>
+    </section>
   );
 }

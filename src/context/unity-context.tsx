@@ -15,13 +15,16 @@ import type {
   AIPlanRequestPayload,
   AIPlanResult,
   BlockId,
+  DailyHistorySnapshot,
   DailyLog,
   DayMode,
   EnergyLevel,
+  PlannedTask,
   StillnessState,
   SyllabusSubject,
   TrackId,
   UnityPopupMode,
+  UpcomingEvent,
   UserSettings,
 } from "@/types/unity";
 import {
@@ -55,11 +58,19 @@ import {
   type SpeechRecognitionInstanceLike,
   applyDisruptionReschedule,
   applyNoStudyReschedule,
+  buildDailyHistorySnapshot,
+  filterTasksKeepingKeywords,
   getSpeechRecognitionCtor,
   getUnityGreeting,
   isMorningNow,
   isSpeechRecognitionSupported,
+  matchUpcomingEvent,
+  normalizeEventType,
   parseFreeTimeActivity,
+  pruneDailyHistory,
+  pruneUpcomingEvents,
+  resolveFutureDateQuery,
+  resolveHistoryDateQuery,
   speakUnity,
   stopUnitySpeech,
 } from "@/lib/unity/unity";
@@ -70,6 +81,8 @@ export type CloudSyncState = "local" | "syncing" | "synced" | "offline";
 
 interface StillnessContextValue {
   state: StillnessState;
+  activeUid: string | null;
+  getLatestState: () => StillnessState;
   hydrated: boolean;
   cloudSyncState: CloudSyncState;
   todayKey: string;
@@ -103,6 +116,8 @@ interface StillnessContextValue {
   toggleUnityWakeWord: () => void;
   toggleUnityVoiceMuted: () => void;
   speakWithUnity: (text: string) => void;
+  liveSessionActive: boolean;
+  setLiveSessionActive: (active: boolean) => void;
 
   // Focus Shield state & actions
   focusShieldOpen: boolean;
@@ -114,6 +129,12 @@ interface StillnessContextValue {
   // Routine & planning actions
   updateSettings: (patch: Partial<UserSettings>) => void;
   setManualDayMode: (mode: DayMode | null) => void;
+  skipCollegeToday: () => { ok: boolean; openWindowMinutes: number; snapshot: StillnessState };
+  rescheduleCollege: (options: {
+    startTime?: string;
+    endTime?: string;
+    restore?: boolean;
+  }) => { ok: boolean; collegeStart: string; collegeEnd: string; snapshot: StillnessState };
   toggleBlockComplete: (blockId: BlockId) => void;
   updateTodayLog: (patch: Partial<DailyLog>) => void;
   updateBookReading: (title: string, pagesRead: number) => void;
@@ -122,6 +143,46 @@ interface StillnessContextValue {
   removePlannedTask: (taskId: string) => void;
   updatePlannedTaskDuration: (taskId: string, durationMinutes: number) => void;
   addManualLibraryTask: (title: string, durationMinutes: number, track?: TrackId | "reading") => void;
+  updateTask: (
+    taskId: string,
+    updates: Partial<Pick<PlannedTask, "title" | "durationMinutes" | "slotLabel" | "completed" | "track">>,
+  ) => { ok: boolean; task?: PlannedTask; list?: "today" | "sunday"; snapshot: StillnessState };
+  deleteTask: (taskId: string) => { ok: boolean; task?: PlannedTask; list?: "today" | "sunday"; snapshot: StillnessState };
+  deleteAllTasksExcept: (keepKeywords: string[]) => {
+    ok: boolean;
+    keptTasks: PlannedTask[];
+    deletedTasks: PlannedTask[];
+    deletedCount: number;
+    snapshot: StillnessState;
+  };
+  addTask: (task: {
+    title: string;
+    durationMinutes: number;
+    track?: PlannedTask["track"];
+    slotLabel?: string;
+    reason?: string;
+  }) => PlannedTask | null;
+  getDayHistory: (dateQuery: string) => {
+    found: boolean;
+    date: string;
+    snapshot: DailyHistorySnapshot | null;
+    availableDates: string[];
+  };
+  addFutureEvent: (input: {
+    date: string;
+    title: string;
+    time?: string;
+    durationMinutes?: number;
+    type?: string;
+  }) => { ok: boolean; event?: UpcomingEvent; snapshot: StillnessState };
+  getUpcomingEvents: (dateQuery?: string) => {
+    dateFilter: string | null;
+    events: UpcomingEvent[];
+  };
+  deleteFutureEvent: (
+    title: string,
+    dateQuery?: string,
+  ) => { ok: boolean; deletedEvent?: UpcomingEvent; snapshot: StillnessState };
   applyDisruption: (disruptionText: string, speakReply?: boolean) => DisruptionRescheduleResult;
   applyNoStudy: (rawText?: string, useHinglish?: boolean) => NoStudyRescheduleResult;
   scheduleFreeTimeActivity: (activityText: string, durationMinutes: number) => string;
@@ -203,6 +264,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
   const [lastDisruption, setLastDisruption] =
     useState<DisruptionRescheduleResult | null>(null);
   const [focusShieldOpen, setFocusShieldOpen] = useState(false);
+  const [liveSessionActive, setLiveSessionActive] = useState(false);
   const [wakeError, setWakeError] = useState(false);
 
   const wakeRecRef = useRef<SpeechRecognitionInstanceLike | null>(null);
@@ -211,6 +273,126 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
   const remoteReadyForUidRef = useRef<string | null>(null);
   const saveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressNextCloudSaveRef = useRef<boolean>(false);
+  const stateRef = useRef<StillnessState>(state);
+  const activeUidRef = useRef<string | null>(activeUid);
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  useEffect(() => {
+    activeUidRef.current = activeUid;
+  }, [activeUid]);
+
+  const getLatestState = useCallback((): StillnessState => {
+    return stateRef.current;
+  }, []);
+
+  /**
+   * Immediately updates stateRef, refreshes today's compact dailyHistory snapshot
+   * (up to 730 days / 2 full years), persists synchronously to localStorage, and updates React state.
+   */
+  const commitState = useCallback(
+    (
+      updater: (prev: StillnessState) => StillnessState,
+      historyExtras?: {
+        skippedToAdd?: string[];
+        remainingToAdd?: string[];
+        collegeOff?: boolean;
+        noStudy?: boolean;
+        note?: string;
+      },
+    ): StillnessState => {
+      const updated = updater(stateRef.current);
+      const { dayMode } = getActiveDayMode(updated.settings, todayKey);
+      const currentLog = getOrCreateLogForDate(
+        updated.logs,
+        todayKey,
+        dayMode,
+        updated.settings,
+      );
+      const completedBlockIds = Object.entries(currentLog.completedBlocks)
+        .filter(([, done]) => Boolean(done))
+        .map(([id]) => id);
+      const collegeOffFlag =
+        historyExtras?.collegeOff ??
+        (updated.settings.manualDayModeOverride === "sunday" &&
+          updated.settings.manualDayModeDate === todayKey);
+
+      const todaySnapshot = buildDailyHistorySnapshot({
+        dateKey: todayKey,
+        dayMode,
+        completedBlockIds,
+        plannedTasks: updated.latestPlan?.tomorrowPlan ?? [],
+        sundayQueue: updated.latestPlan?.sundayQueue ?? [],
+        existing: updated.dailyHistory?.[todayKey],
+        skippedToAdd: historyExtras?.skippedToAdd,
+        remainingToAdd: historyExtras?.remainingToAdd,
+        collegeOff: collegeOffFlag,
+        noStudy: historyExtras?.noStudy,
+        note: historyExtras?.note ?? (currentLog.note || undefined),
+      });
+
+      const next: StillnessState = {
+        ...updated,
+        dailyHistory: pruneDailyHistory({
+          ...(updated.dailyHistory ?? {}),
+          [todayKey]: todaySnapshot,
+        }),
+      };
+
+      stateRef.current = next;
+      if (typeof window !== "undefined") {
+        saveStateToStorage(next, activeUidRef.current);
+      }
+      setState(next);
+      return next;
+    },
+    [todayKey],
+  );
+
+  const getDayHistory = useCallback(
+    (dateQuery: string) => {
+      const current = stateRef.current;
+      const resolvedDate = resolveHistoryDateQuery(dateQuery, todayKey);
+      const history = current.dailyHistory ?? {};
+      const snapshot = history[resolvedDate] ?? null;
+
+      // Also fallback cleanly to DailyLog if an older day exists only in logs.
+      let fallbackSnapshot: DailyHistorySnapshot | null = snapshot;
+      if (!fallbackSnapshot) {
+        const log = current.logs.find((l) => l.date === resolvedDate);
+        if (log) {
+          fallbackSnapshot = buildDailyHistorySnapshot({
+            dateKey: log.date,
+            dayMode: log.dayMode,
+            completedBlockIds: Object.entries(log.completedBlocks)
+              .filter(([, done]) => Boolean(done))
+              .map(([id]) => id),
+            skippedToAdd: log.carryoverTasks,
+            note: log.note || undefined,
+          });
+        }
+      }
+
+      const availableDates = Array.from(
+        new Set([
+          ...Object.keys(history),
+          ...current.logs.map((l) => l.date),
+        ]),
+      )
+        .sort()
+        .slice(-14);
+
+      return {
+        found: Boolean(fallbackSnapshot),
+        date: resolvedDate,
+        snapshot: fallbackSnapshot,
+        availableDates,
+      };
+    },
+    [todayKey],
+  );
 
   // Check Gemini configuration status
   useEffect(() => {
@@ -411,7 +593,8 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     speechSupported &&
     state.settings.unityWakeWordEnabled &&
     !unityOpen &&
-    !focusShieldOpen;
+    !focusShieldOpen &&
+    !liveSessionActive;
 
   useEffect(() => {
     if (!wakeWordActive) {
@@ -558,12 +741,33 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         const logs = [...others, updated]
           .sort((a, b) => a.date.localeCompare(b.date))
           .slice(-30);
-        return {
+        const completedBlockIds = Object.entries(updated.completedBlocks)
+          .filter(([, done]) => Boolean(done))
+          .map(([id]) => id);
+        const snapshot = buildDailyHistorySnapshot({
+          dateKey: todayKey,
+          dayMode,
+          completedBlockIds,
+          plannedTasks: prev.latestPlan?.tomorrowPlan ?? [],
+          sundayQueue: prev.latestPlan?.sundayQueue ?? [],
+          existing: prev.dailyHistory?.[todayKey],
+          collegeOff:
+            prev.settings.manualDayModeOverride === "sunday" &&
+            prev.settings.manualDayModeDate === todayKey,
+          note: updated.note || undefined,
+        });
+        const next: StillnessState = {
           ...prev,
           ...(extra ? extra(prev) : {}),
           logs,
+          dailyHistory: pruneDailyHistory({
+            ...(prev.dailyHistory ?? {}),
+            [todayKey]: snapshot,
+          }),
           lastUpdatedAt: new Date().toISOString(),
         };
+        stateRef.current = next;
+        return next;
       });
     },
     [todayKey],
@@ -661,6 +865,287 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     [todayKey, updateSettings],
   );
 
+  const skipCollegeToday = useCallback((): {
+    ok: boolean;
+    openWindowMinutes: number;
+    snapshot: StillnessState;
+  } => {
+    const snapshot = commitState(
+      (prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          manualDayModeOverride: "sunday",
+          manualDayModeDate: todayKey,
+          sleepDurationMinutes: STRICT_SLEEP_MINUTES,
+        },
+        lastUpdatedAt: new Date().toISOString(),
+      }),
+      {
+        collegeOff: true,
+        skippedToAdd: ["College OFF"],
+      },
+    );
+    const openSched = buildDailySchedule(snapshot.settings, "sunday", todayKey);
+    return {
+      ok: true,
+      openWindowMinutes: openSched.libraryWindowMinutes,
+      snapshot,
+    };
+  }, [commitState, todayKey]);
+
+  const rescheduleCollege = useCallback(
+    (options: {
+      startTime?: string;
+      endTime?: string;
+      restore?: boolean;
+    }): {
+      ok: boolean;
+      collegeStart: string;
+      collegeEnd: string;
+      snapshot: StillnessState;
+    } => {
+      const normalizeTime = (raw?: string): string | undefined => {
+        if (!raw) return undefined;
+        const m = /^(\d{1,2}):(\d{2})$/.exec(raw.trim());
+        if (!m) return undefined;
+        const hh = Math.max(0, Math.min(23, Number(m[1])));
+        const mm = Math.max(0, Math.min(59, Number(m[2])));
+        return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
+      };
+
+      const nextStart = normalizeTime(options.startTime);
+      const nextEnd = normalizeTime(options.endTime);
+
+      const snapshot = commitState((prev) => ({
+        ...prev,
+        settings: {
+          ...prev.settings,
+          collegeStart: nextStart ?? prev.settings.collegeStart,
+          collegeEnd: nextEnd ?? prev.settings.collegeEnd,
+          manualDayModeOverride:
+            options.restore ? "college" : prev.settings.manualDayModeOverride,
+          manualDayModeDate: options.restore
+            ? todayKey
+            : prev.settings.manualDayModeDate,
+          sleepDurationMinutes: STRICT_SLEEP_MINUTES,
+        },
+        lastUpdatedAt: new Date().toISOString(),
+      }));
+
+      return {
+        ok: true,
+        collegeStart: snapshot.settings.collegeStart,
+        collegeEnd: snapshot.settings.collegeEnd,
+        snapshot,
+      };
+    },
+    [commitState, todayKey],
+  );
+
+  // Auto-ensure today's dailyHistory snapshot exists whenever the day rolls over.
+  useEffect(() => {
+    if (!hydrated || todayKey === "1970-01-01") return;
+    if (stateRef.current.dailyHistory?.[todayKey]) return;
+    commitState((prev) => prev);
+  }, [hydrated, todayKey, commitState]);
+
+  const ensurePlanForMutation = useCallback(
+    (prev: StillnessState): AIPlanResult => {
+      if (prev.latestPlan) return prev.latestPlan;
+      const { dayMode } = getActiveDayMode(prev.settings, todayKey);
+      const sched = buildDailySchedule(prev.settings, dayMode, todayKey);
+      return buildRuleBasedPlan({
+        targetDate: todayKey,
+        targetDayMode: dayMode,
+        libraryWindowMinutes: sched.libraryWindowMinutes,
+        libraryStart: sched.libraryStart,
+        libraryEnd: sched.libraryEnd,
+        settings: prev.settings,
+        recentLogs: prev.logs,
+        subjects: prev.subjects,
+        queuedTopics,
+        carryoverText: "",
+      });
+    },
+    [queuedTopics, todayKey],
+  );
+
+  const addFutureEvent = useCallback(
+    (input: {
+      date: string;
+      title: string;
+      time?: string;
+      durationMinutes?: number;
+      type?: string;
+    }): { ok: boolean; event?: UpcomingEvent; snapshot: StillnessState } => {
+      const cleanTitle = input.title.trim();
+      if (!cleanTitle) {
+        return { ok: false, snapshot: stateRef.current };
+      }
+
+      const resolvedDate = resolveFutureDateQuery(input.date, todayKey);
+      const event: UpcomingEvent = {
+        id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        date: resolvedDate,
+        title: cleanTitle.slice(0, 120),
+        time: input.time?.trim() || undefined,
+        durationMinutes:
+          typeof input.durationMinutes === "number" &&
+          Number.isFinite(input.durationMinutes) &&
+          input.durationMinutes > 0
+            ? Math.min(720, Math.round(input.durationMinutes))
+            : undefined,
+        type: normalizeEventType(input.type),
+        createdAt: new Date().toISOString(),
+      };
+
+      const snapshot = commitState((prev) => {
+        const events = pruneUpcomingEvents(
+          [...(prev.upcomingEvents ?? []), event],
+          todayKey,
+        );
+
+        let nextPlan = prev.latestPlan;
+        // Immediately include in today's active schedule if the event is scheduled for today.
+        if (resolvedDate === todayKey) {
+          const base = ensurePlanForMutation(prev);
+          const taskId = `event-${event.id}`;
+          if (!base.tomorrowPlan.some((t) => t.id === taskId)) {
+            nextPlan = {
+              ...base,
+              generatedAt: new Date().toISOString(),
+              tomorrowPlan: [
+                ...base.tomorrowPlan,
+                {
+                  id: taskId,
+                  title: event.title,
+                  track: event.type === "exam" ? "review" : "buffer",
+                  durationMinutes: event.durationMinutes ?? 60,
+                  slotLabel: event.time ?? "Scheduled today",
+                  reason: `Upcoming ${event.type} auto-applied for ${event.date}.`,
+                },
+              ],
+            };
+          }
+        }
+
+        return {
+          ...prev,
+          settings: {
+            ...prev.settings,
+            sleepDurationMinutes: STRICT_SLEEP_MINUTES,
+          },
+          upcomingEvents: events,
+          latestPlan: nextPlan,
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+
+      return { ok: true, event, snapshot };
+    },
+    [commitState, ensurePlanForMutation, todayKey],
+  );
+
+  const getUpcomingEvents = useCallback(
+    (dateQuery?: string) => {
+      const all = pruneUpcomingEvents(stateRef.current.upcomingEvents, todayKey);
+      if (dateQuery && dateQuery.trim()) {
+        const resolved = resolveFutureDateQuery(dateQuery, todayKey);
+        return {
+          dateFilter: resolved,
+          events: all.filter((ev) => ev.date === resolved),
+        };
+      }
+      return {
+        dateFilter: null,
+        events: all.filter((ev) => ev.date >= todayKey),
+      };
+    },
+    [todayKey],
+  );
+
+  const deleteFutureEvent = useCallback(
+    (
+      title: string,
+      dateQuery?: string,
+    ): { ok: boolean; deletedEvent?: UpcomingEvent; snapshot: StillnessState } => {
+      const dateFilter = dateQuery?.trim()
+        ? resolveFutureDateQuery(dateQuery, todayKey)
+        : undefined;
+      let removed: UpcomingEvent | null = null;
+
+      const snapshot = commitState((prev) => {
+        const currentEvents = prev.upcomingEvents ?? [];
+        const target = matchUpcomingEvent(currentEvents, title, dateFilter);
+        if (!target) return prev;
+        removed = target;
+
+        const nextEvents = currentEvents.filter((ev) => ev.id !== target.id);
+        const taskId = `event-${target.id}`;
+        const nextPlan = prev.latestPlan
+          ? {
+              ...prev.latestPlan,
+              generatedAt: new Date().toISOString(),
+              tomorrowPlan: prev.latestPlan.tomorrowPlan.filter((t) => t.id !== taskId),
+            }
+          : prev.latestPlan;
+
+        return {
+          ...prev,
+          upcomingEvents: nextEvents,
+          latestPlan: nextPlan,
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+
+      return removed
+        ? { ok: true, deletedEvent: removed, snapshot }
+        : { ok: false, snapshot };
+    },
+    [commitState, todayKey],
+  );
+
+  // Auto-apply any upcomingEvents matching todayKey into today's active schedule
+  // (keeps strict 8-hour Sleep Lock protected).
+  useEffect(() => {
+    if (!hydrated || todayKey === "1970-01-01") return;
+    const events = stateRef.current.upcomingEvents ?? [];
+    const todayEvents = events.filter((ev) => ev.date === todayKey);
+    if (todayEvents.length === 0) return;
+
+    const existingIds = new Set(
+      (stateRef.current.latestPlan?.tomorrowPlan ?? []).map((t) => t.id),
+    );
+    const missing = todayEvents.filter((ev) => !existingIds.has(`event-${ev.id}`));
+    if (missing.length === 0) return;
+
+    commitState((prev) => {
+      const base = ensurePlanForMutation(prev);
+      const additions = missing.map((ev) => ({
+        id: `event-${ev.id}`,
+        title: ev.title,
+        track: (ev.type === "exam" ? "review" : "buffer") as PlannedTask["track"],
+        durationMinutes: ev.durationMinutes ?? 60,
+        slotLabel: ev.time ?? "Scheduled today",
+        reason: `Auto-applied ${ev.type} for ${ev.date}.`,
+      }));
+      return {
+        ...prev,
+        settings: {
+          ...prev.settings,
+          sleepDurationMinutes: STRICT_SLEEP_MINUTES,
+        },
+        latestPlan: {
+          ...base,
+          generatedAt: new Date().toISOString(),
+          tomorrowPlan: [...base.tomorrowPlan, ...additions],
+        },
+        lastUpdatedAt: new Date().toISOString(),
+      };
+    });
+  }, [hydrated, todayKey, state.upcomingEvents, commitState, ensurePlanForMutation]);
+
   const toggleBlockComplete = useCallback(
     (blockId: BlockId) => {
       upsertTodayLog((current, prev) => ({
@@ -708,86 +1193,78 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     [upsertTodayLog],
   );
 
-  const ensurePlanForMutation = useCallback(
-    (prev: StillnessState): AIPlanResult => {
-      if (prev.latestPlan) return prev.latestPlan;
-      const { dayMode } = getActiveDayMode(prev.settings, todayKey);
-      const sched = buildDailySchedule(prev.settings, dayMode, todayKey);
-      return buildRuleBasedPlan({
-        targetDate: todayKey,
-        targetDayMode: dayMode,
-        libraryWindowMinutes: sched.libraryWindowMinutes,
-        libraryStart: sched.libraryStart,
-        libraryEnd: sched.libraryEnd,
-        settings: prev.settings,
-        recentLogs: prev.logs,
-        subjects: prev.subjects,
-        queuedTopics,
-        carryoverText: "",
-      });
-    },
-    [queuedTopics, todayKey],
-  );
-
-  const togglePlannedTaskComplete = useCallback((taskId: string) => {
-    setState((prev) => {
-      if (!prev.latestPlan) return prev;
-      return {
-        ...prev,
-        latestPlan: {
-          ...prev.latestPlan,
-          tomorrowPlan: prev.latestPlan.tomorrowPlan.map((t) =>
-            t.id === taskId ? { ...t, completed: !t.completed } : t,
-          ),
-        },
-        lastUpdatedAt: new Date().toISOString(),
-      };
-    });
-  }, []);
-
-  const moveSundayTaskToTomorrow = useCallback((taskId: string) => {
-    setState((prev) => {
-      if (!prev.latestPlan) return prev;
-      const target = prev.latestPlan.sundayQueue.find((t) => t.id === taskId);
-      if (!target) return prev;
-      return {
-        ...prev,
-        latestPlan: {
-          ...prev.latestPlan,
-          tomorrowPlan: [
-            ...prev.latestPlan.tomorrowPlan,
-            { ...target, slotLabel: "Added manually" },
-          ],
-          sundayQueue: prev.latestPlan.sundayQueue.filter((t) => t.id !== taskId),
-        },
-        lastUpdatedAt: new Date().toISOString(),
-      };
-    });
-  }, []);
-
-  const removePlannedTask = useCallback((taskId: string) => {
-    setState((prev) => {
-      if (!prev.latestPlan) return prev;
-      return {
-        ...prev,
-        latestPlan: {
-          ...prev.latestPlan,
-          tomorrowPlan: prev.latestPlan.tomorrowPlan.filter((t) => t.id !== taskId),
-        },
-        lastUpdatedAt: new Date().toISOString(),
-      };
-    });
-  }, []);
-
-  const updatePlannedTaskDuration = useCallback(
-    (taskId: string, durationMinutes: number) => {
-      const safe = Math.max(10, Math.min(180, Math.round(durationMinutes)));
-      setState((prev) => {
+  const togglePlannedTaskComplete = useCallback(
+    (taskId: string) => {
+      commitState((prev) => {
         if (!prev.latestPlan) return prev;
         return {
           ...prev,
           latestPlan: {
             ...prev.latestPlan,
+            generatedAt: new Date().toISOString(),
+            tomorrowPlan: prev.latestPlan.tomorrowPlan.map((t) =>
+              t.id === taskId ? { ...t, completed: !t.completed } : t,
+            ),
+          },
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+    },
+    [commitState],
+  );
+
+  const moveSundayTaskToTomorrow = useCallback(
+    (taskId: string) => {
+      commitState((prev) => {
+        if (!prev.latestPlan) return prev;
+        const target = prev.latestPlan.sundayQueue.find((t) => t.id === taskId);
+        if (!target) return prev;
+        return {
+          ...prev,
+          latestPlan: {
+            ...prev.latestPlan,
+            generatedAt: new Date().toISOString(),
+            tomorrowPlan: [
+              ...prev.latestPlan.tomorrowPlan,
+              { ...target, slotLabel: "Added manually" },
+            ],
+            sundayQueue: prev.latestPlan.sundayQueue.filter((t) => t.id !== taskId),
+          },
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+    },
+    [commitState],
+  );
+
+  const removePlannedTask = useCallback(
+    (taskId: string) => {
+      commitState((prev) => {
+        if (!prev.latestPlan) return prev;
+        return {
+          ...prev,
+          latestPlan: {
+            ...prev.latestPlan,
+            generatedAt: new Date().toISOString(),
+            tomorrowPlan: prev.latestPlan.tomorrowPlan.filter((t) => t.id !== taskId),
+          },
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+    },
+    [commitState],
+  );
+
+  const updatePlannedTaskDuration = useCallback(
+    (taskId: string, durationMinutes: number) => {
+      const safe = Math.max(10, Math.min(180, Math.round(durationMinutes)));
+      commitState((prev) => {
+        if (!prev.latestPlan) return prev;
+        return {
+          ...prev,
+          latestPlan: {
+            ...prev.latestPlan,
+            generatedAt: new Date().toISOString(),
             tomorrowPlan: prev.latestPlan.tomorrowPlan.map((t) =>
               t.id === taskId ? { ...t, durationMinutes: safe } : t,
             ),
@@ -796,51 +1273,240 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         };
       });
     },
-    [],
+    [commitState],
   );
 
-  const addManualLibraryTask = useCallback(
-    (title: string, durationMinutes: number, track: TrackId | "reading" = "cse") => {
-      const clean = title.trim();
-      if (!clean) return;
-      const safeMins = Math.max(10, Math.min(180, Math.round(durationMinutes || 30)));
-      setState((prev) => {
+  const addTask = useCallback(
+    (task: {
+      title: string;
+      durationMinutes: number;
+      track?: PlannedTask["track"];
+      slotLabel?: string;
+      reason?: string;
+    }): PlannedTask | null => {
+      const clean = task.title.trim();
+      if (!clean) return null;
+      const safeMins = Math.max(5, Math.min(240, Math.round(task.durationMinutes || 30)));
+      const created: PlannedTask = {
+        id: `unity-task-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        title: clean,
+        track: task.track ?? "cse",
+        durationMinutes: safeMins,
+        slotLabel: task.slotLabel?.trim() || "Added via Unity",
+        reason: task.reason?.trim() || "Added to today's plan.",
+        completed: false,
+      };
+
+      commitState((prev) => {
         const base = ensurePlanForMutation(prev);
         return {
           ...prev,
           latestPlan: {
             ...base,
-            tomorrowPlan: [
-              ...base.tomorrowPlan,
-              {
-                id: `unity-add-${Date.now()}`,
-                title: clean,
-                track,
-                durationMinutes: safeMins,
-                slotLabel: "Added via Unity",
-                reason: "Confirmed in your Unity briefing.",
-              },
-            ],
+            generatedAt: new Date().toISOString(),
+            tomorrowPlan: [...base.tomorrowPlan, created],
           },
           lastUpdatedAt: new Date().toISOString(),
         };
       });
+
+      return created;
     },
-    [ensurePlanForMutation],
+    [commitState, ensurePlanForMutation],
+  );
+
+  const updateTask = useCallback(
+    (
+      taskId: string,
+      updates: Partial<Pick<PlannedTask, "title" | "durationMinutes" | "slotLabel" | "completed" | "track">>,
+    ): { ok: boolean; task?: PlannedTask; list?: "today" | "sunday"; snapshot: StillnessState } => {
+      let updatedTask: PlannedTask | undefined;
+      let foundList: "today" | "sunday" | undefined;
+
+      const snapshot = commitState((prev) => {
+        if (!prev.latestPlan) return prev;
+        const patchTask = (t: PlannedTask): PlannedTask => {
+          const nextTitle =
+            typeof updates.title === "string" && updates.title.trim()
+              ? updates.title.trim()
+              : t.title;
+          const nextDuration =
+            typeof updates.durationMinutes === "number" &&
+            Number.isFinite(updates.durationMinutes)
+              ? Math.max(5, Math.min(240, Math.round(updates.durationMinutes)))
+              : t.durationMinutes;
+          const nextSlot =
+            typeof updates.slotLabel === "string"
+              ? updates.slotLabel.trim() || undefined
+              : t.slotLabel;
+          const nextCompleted =
+            typeof updates.completed === "boolean"
+              ? updates.completed
+              : t.completed;
+          const nextTrack = updates.track ?? t.track;
+          return {
+            ...t,
+            title: nextTitle,
+            durationMinutes: nextDuration,
+            slotLabel: nextSlot,
+            completed: nextCompleted,
+            track: nextTrack,
+          };
+        };
+
+        const tomorrowPlan = prev.latestPlan.tomorrowPlan.map((t) => {
+          if (t.id !== taskId) return t;
+          foundList = "today";
+          updatedTask = patchTask(t);
+          return updatedTask;
+        });
+
+        const sundayQueue = prev.latestPlan.sundayQueue.map((t) => {
+          if (t.id !== taskId) return t;
+          foundList = "sunday";
+          updatedTask = patchTask(t);
+          return updatedTask;
+        });
+
+        if (!foundList) return prev;
+
+        return {
+          ...prev,
+          latestPlan: {
+            ...prev.latestPlan,
+            generatedAt: new Date().toISOString(),
+            tomorrowPlan,
+            sundayQueue,
+          },
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+
+      return foundList
+        ? { ok: true, task: updatedTask, list: foundList, snapshot }
+        : { ok: false, snapshot };
+    },
+    [commitState],
+  );
+
+  const deleteTask = useCallback(
+    (taskId: string): { ok: boolean; task?: PlannedTask; list?: "today" | "sunday"; snapshot: StillnessState } => {
+      let removedTask: PlannedTask | undefined;
+      let foundList: "today" | "sunday" | undefined;
+
+      const snapshot = commitState((prev) => {
+        if (!prev.latestPlan) return prev;
+        const todayTarget = prev.latestPlan.tomorrowPlan.find((t) => t.id === taskId);
+        const sundayTarget = prev.latestPlan.sundayQueue.find((t) => t.id === taskId);
+
+        if (todayTarget) {
+          removedTask = todayTarget;
+          foundList = "today";
+        } else if (sundayTarget) {
+          removedTask = sundayTarget;
+          foundList = "sunday";
+        } else {
+          return prev;
+        }
+
+        return {
+          ...prev,
+          latestPlan: {
+            ...prev.latestPlan,
+            generatedAt: new Date().toISOString(),
+            tomorrowPlan: prev.latestPlan.tomorrowPlan.filter((t) => t.id !== taskId),
+            sundayQueue: prev.latestPlan.sundayQueue.filter((t) => t.id !== taskId),
+          },
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      }, removedTask ? { skippedToAdd: [`Deleted: ${removedTask.title}`] } : undefined);
+
+      return foundList
+        ? { ok: true, task: removedTask, list: foundList, snapshot }
+        : { ok: false, snapshot };
+    },
+    [commitState],
+  );
+
+  const deleteAllTasksExcept = useCallback(
+    (keepKeywords: string[]): {
+      ok: boolean;
+      keptTasks: PlannedTask[];
+      deletedTasks: PlannedTask[];
+      deletedCount: number;
+      snapshot: StillnessState;
+    } => {
+      let keptTasks: PlannedTask[] = [];
+      let deletedTasks: PlannedTask[] = [];
+
+      const snapshot = commitState((prev) => {
+        const base = ensurePlanForMutation(prev);
+        const result = filterTasksKeepingKeywords(base.tomorrowPlan, keepKeywords);
+        keptTasks = result.kept;
+        deletedTasks = result.deleted;
+
+        const keepLabel = keepKeywords.map((k) => k.trim()).filter(Boolean).join(", ");
+        const note = keepLabel
+          ? `Bulk-cleared ${deletedTasks.length} task${deletedTasks.length === 1 ? "" : "s"}, keeping: ${keepLabel}. Strict 8h sleep lock stays protected.`
+          : `Cleared all ${deletedTasks.length} task${deletedTasks.length === 1 ? "" : "s"} from today's schedule. Strict 8h sleep lock stays protected.`;
+
+        return {
+          ...prev,
+          settings: {
+            ...prev.settings,
+            sleepDurationMinutes: STRICT_SLEEP_MINUTES,
+          },
+          latestPlan: {
+            ...base,
+            generatedAt: new Date().toISOString(),
+            coachNote: note,
+            tomorrowPlan: keptTasks,
+            adjustments: [note, "Protected: 8h sleep lock."],
+            sleepLockedConfirmed: true,
+          },
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+
+      return {
+        ok: true,
+        keptTasks,
+        deletedTasks,
+        deletedCount: deletedTasks.length,
+        snapshot,
+      };
+    },
+    [commitState, ensurePlanForMutation],
+  );
+
+  const addManualLibraryTask = useCallback(
+    (title: string, durationMinutes: number, track: TrackId | "reading" = "cse") => {
+      addTask({
+        title,
+        durationMinutes,
+        track,
+        slotLabel: "Added via Unity",
+        reason: "Confirmed in your Unity briefing.",
+      });
+    },
+    [addTask],
   );
 
   const applyDisruption = useCallback(
     (disruptionText: string, speakReply = true): DisruptionRescheduleResult => {
-      const basePlan = state.latestPlan ?? ensurePlanForMutation(state);
+      const currentState = stateRef.current;
+      const { dayMode: currentDayMode } = getActiveDayMode(currentState.settings, todayKey);
+      const currentSchedule = buildDailySchedule(currentState.settings, currentDayMode, todayKey);
+      const basePlan = currentState.latestPlan ?? ensurePlanForMutation(currentState);
       const result = applyDisruptionReschedule(
         basePlan,
         disruptionText,
-        todaySchedule.libraryStart,
-        todaySchedule.libraryWindowMinutes,
+        currentSchedule.libraryStart,
+        currentSchedule.libraryWindowMinutes,
       );
 
       setLastDisruption(result);
-      setState((prev) => {
+      commitState((prev) => {
         const { dayMode } = getActiveDayMode(prev.settings, todayKey);
         const currentLog = getOrCreateLogForDate(
           prev.logs,
@@ -870,36 +1536,33 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
-      if (speakReply && !state.settings.unityVoiceMuted) {
+      if (speakReply && !currentState.settings.unityVoiceMuted) {
         speakUnity(
           result.summary,
           false,
           () => setUnitySpeaking(true),
           () => setUnitySpeaking(false),
-          state.settings.unityLanguage ?? "en-IN",
+          currentState.settings.unityLanguage ?? "en-IN",
         );
       }
 
       return result;
     },
-    [
-      ensurePlanForMutation,
-      state,
-      todayKey,
-      todaySchedule.libraryStart,
-      todaySchedule.libraryWindowMinutes,
-    ],
+    [commitState, ensurePlanForMutation, todayKey],
   );
 
   const applyNoStudy = useCallback(
     (rawText?: string, useHinglish = false): NoStudyRescheduleResult => {
-      const basePlan = state.latestPlan ?? ensurePlanForMutation(state);
+      const currentState = stateRef.current;
+      const { dayMode: currentDayMode } = getActiveDayMode(currentState.settings, todayKey);
+      const currentSchedule = buildDailySchedule(currentState.settings, currentDayMode, todayKey);
+      const basePlan = currentState.latestPlan ?? ensurePlanForMutation(currentState);
       const result = applyNoStudyReschedule(
         basePlan,
-        todaySchedule.libraryStart,
-        todaySchedule.libraryEnd,
-        todaySchedule.libraryWindowMinutes,
-        state.settings.bedtime,
+        currentSchedule.libraryStart,
+        currentSchedule.libraryEnd,
+        currentSchedule.libraryWindowMinutes,
+        currentState.settings.bedtime,
         useHinglish,
       );
 
@@ -914,49 +1577,54 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         summary: result.summary,
       });
 
-      setState((prev) => {
-        const { dayMode } = getActiveDayMode(prev.settings, todayKey);
-        const currentLog = getOrCreateLogForDate(
-          prev.logs,
-          todayKey,
-          dayMode,
-          prev.settings,
-        );
-        const tag = rawText?.trim()
-          ? `Unity no-study: "${rawText.trim()}"`
-          : "Unity: no study today (moved tasks to Sunday)";
-        const updatedLog: DailyLog = {
-          ...currentLog,
-          note: currentLog.note ? `${currentLog.note}. ${tag}` : tag,
-          sleepHoursLocked: 8,
-        };
-        return {
-          ...prev,
-          latestPlan: result.updatedPlan,
-          logs: [...prev.logs.filter((l) => l.date !== todayKey), updatedLog]
-            .sort((a, b) => a.date.localeCompare(b.date))
-            .slice(-30),
-          lastUpdatedAt: new Date().toISOString(),
-        };
-      });
+      commitState(
+        (prev) => {
+          const { dayMode } = getActiveDayMode(prev.settings, todayKey);
+          const currentLog = getOrCreateLogForDate(
+            prev.logs,
+            todayKey,
+            dayMode,
+            prev.settings,
+          );
+          const tag = rawText?.trim()
+            ? `Unity no-study: "${rawText.trim()}"`
+            : "Unity: no study today (moved tasks to Sunday)";
+          const updatedLog: DailyLog = {
+            ...currentLog,
+            note: currentLog.note ? `${currentLog.note}. ${tag}` : tag,
+            sleepHoursLocked: 8,
+          };
+          return {
+            ...prev,
+            latestPlan: result.updatedPlan,
+            logs: [...prev.logs.filter((l) => l.date !== todayKey), updatedLog]
+              .sort((a, b) => a.date.localeCompare(b.date))
+              .slice(-30),
+            lastUpdatedAt: new Date().toISOString(),
+          };
+        },
+        {
+          noStudy: true,
+          skippedToAdd: [
+            "No study today",
+            ...result.movedToSunday.map((t) => `${t.title} → Sunday`),
+          ],
+        },
+      );
 
       return result;
     },
-    [
-      ensurePlanForMutation,
-      state,
-      todayKey,
-      todaySchedule.libraryStart,
-      todaySchedule.libraryEnd,
-      todaySchedule.libraryWindowMinutes,
-    ],
+    [commitState, ensurePlanForMutation, todayKey],
   );
 
   const scheduleFreeTimeActivity = useCallback(
     (activityText: string, durationMinutes: number): string => {
+      const currentState = stateRef.current;
+      const { dayMode: currentDayMode } = getActiveDayMode(currentState.settings, todayKey);
+      const currentSchedule = buildDailySchedule(currentState.settings, currentDayMode, todayKey);
       const choice = parseFreeTimeActivity(activityText);
       const safeDuration = Math.max(15, Math.min(360, Math.round(durationMinutes)));
-      const startMin = parseTimeToMinutes(todaySchedule.libraryStart);
+      const startMin = parseTimeToMinutes(currentSchedule.libraryStart);
       const slotLabel = `${formatMinutesToTime(startMin)}–${formatMinutesToTime(startMin + safeDuration)}`;
 
       const newTask = {
@@ -968,40 +1636,45 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         reason: choice.reason,
       };
 
-      setState((prev) => {
-        const base = ensurePlanForMutation(prev);
-        const kept = base.tomorrowPlan.filter((t) => !t.id.startsWith("free-time-"));
-        const updatedPlan: AIPlanResult = {
-          ...base,
-          generatedAt: new Date().toISOString(),
-          coachNote: `Scheduled ${choice.title} (${formatDuration(safeDuration)}) for your open evening window. Strict 8h sleep lock stays protected at ${prev.settings.bedtime}.`,
-          tomorrowPlan: [...kept, newTask],
-          adjustments: [
-            `Open window updated by voice: ${choice.title} (${formatDuration(safeDuration)}).`,
-            "Protected: 8h sleep lock, baths, meals & non-study routines.",
-          ],
-          sleepLockedConfirmed: true,
-        };
-        return {
-          ...prev,
-          latestPlan: updatedPlan,
-          lastUpdatedAt: new Date().toISOString(),
-        };
-      });
+      commitState(
+        (prev) => {
+          const base = ensurePlanForMutation(prev);
+          const kept = base.tomorrowPlan.filter((t) => !t.id.startsWith("free-time-"));
+          const updatedPlan: AIPlanResult = {
+            ...base,
+            generatedAt: new Date().toISOString(),
+            coachNote: `Scheduled ${choice.title} (${formatDuration(safeDuration)}) for your open evening window. Strict 8h sleep lock stays protected at ${prev.settings.bedtime}.`,
+            tomorrowPlan: [...kept, newTask],
+            adjustments: [
+              `Open window updated by voice: ${choice.title} (${formatDuration(safeDuration)}).`,
+              "Protected: 8h sleep lock, baths, meals & non-study routines.",
+            ],
+            sleepLockedConfirmed: true,
+          };
+          return {
+            ...prev,
+            latestPlan: updatedPlan,
+            lastUpdatedAt: new Date().toISOString(),
+          };
+        },
+        {
+          remainingToAdd: [`${choice.title} (${formatDuration(safeDuration)})`],
+        },
+      );
 
       setLastDisruption((prev) =>
         prev
           ? {
               ...prev,
               keptTasks: [newTask],
-              summary: `Scheduled ${choice.title} (${formatDuration(safeDuration)}) before your ${state.settings.bedtime} sleep lock.`,
+              summary: `Scheduled ${choice.title} (${formatDuration(safeDuration)}) before your ${currentState.settings.bedtime} sleep lock.`,
             }
           : prev,
       );
 
-      return `Wonderful, sir. I've scheduled ${choice.title} for ${formatDuration(safeDuration)} before your ${state.settings.bedtime} sleep lock.`;
+      return `Wonderful, sir. I've scheduled ${choice.title} for ${formatDuration(safeDuration)} before your ${currentState.settings.bedtime} sleep lock.`;
     },
-    [ensurePlanForMutation, todaySchedule.libraryStart, state.settings.bedtime],
+    [commitState, ensurePlanForMutation, todayKey],
   );
 
   const addSubject = useCallback((trackId: TrackId, name: string, code?: string) => {
@@ -1346,6 +2019,8 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
 
   const value: StillnessContextValue = {
     state,
+    activeUid,
+    getLatestState,
     hydrated,
     cloudSyncState,
     todayKey,
@@ -1372,6 +2047,8 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     toggleUnityWakeWord,
     toggleUnityVoiceMuted,
     speakWithUnity,
+    liveSessionActive,
+    setLiveSessionActive,
     focusShieldOpen,
     openFocusShield,
     closeFocusShield,
@@ -1379,6 +2056,8 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     removeDistractingApp,
     updateSettings,
     setManualDayMode,
+    skipCollegeToday,
+    rescheduleCollege,
     toggleBlockComplete,
     updateTodayLog,
     updateBookReading,
@@ -1387,6 +2066,14 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     removePlannedTask,
     updatePlannedTaskDuration,
     addManualLibraryTask,
+    updateTask,
+    deleteTask,
+    deleteAllTasksExcept,
+    addTask,
+    getDayHistory,
+    addFutureEvent,
+    getUpcomingEvents,
+    deleteFutureEvent,
     applyDisruption,
     applyNoStudy,
     scheduleFreeTimeActivity,

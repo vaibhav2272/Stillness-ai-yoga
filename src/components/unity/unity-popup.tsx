@@ -21,7 +21,10 @@ import {
   X,
 } from "lucide-react";
 import { useStillness } from "@/context/unity-context";
-import { formatDuration, getDateKeyOffset } from "@/lib/unity/schedule";
+import {
+  formatDuration,
+  getDateKeyOffset,
+} from "@/lib/unity/schedule";
 import {
   FREE_TIME_SUGGESTIONS,
   type SpeechRecognitionInstanceLike,
@@ -30,7 +33,6 @@ import {
   isConfirmIntent,
   isDisruptionIntent,
   isHinglishText,
-  isMorningNow,
   isNoStudyIntent,
   isReplanIntent,
   speakUnity,
@@ -206,12 +208,9 @@ export function UnityPopup() {
 
       // 3. Plan confirmation by voice
       if (isConfirmIntent(clean) && unityModeRef.current === "briefing") {
-        const msg = isMorningNow()
-          ? "Plan confirmed, sir. Your 8-hour sleep stays protected. Have a calm, focused day."
-          : "Updated and confirmed, sir. Everything stays grounded around your stillness.";
+        const msg = "Theek hai sir, aaj ka plan saved hai. Strict 8h sleep lock protected hai.";
         setConfirmedNote(msg);
         sayAndListen(msg, false);
-        window.setTimeout(() => closeUnity(), 1800);
         return;
       }
 
@@ -255,14 +254,13 @@ export function UnityPopup() {
       applyDisruption,
       applyNoStudy,
       briefingDuration,
-      closeUnity,
       replanWithAI,
       sayAndListen,
       scheduleFreeTimeActivity,
       setUnityMode,
-      state.settings.unityLanguage,
+      state.settings,
       todayKey,
-      todaySchedule.libraryWindowMinutes,
+      todaySchedule,
     ],
   );
 
@@ -387,12 +385,9 @@ export function UnityPopup() {
   };
 
   const handleConfirmMorning = () => {
-    const msg = isMorningNow()
-      ? "Plan confirmed, sir. Your 8-hour sleep stays protected. Have a calm, focused day."
-      : "Updated and confirmed, sir. Everything stays grounded around your stillness.";
+    const msg = "All set, sir. Today's plan is saved calmly while protecting your 8-hour sleep lock.";
     sayAndListen(msg, false);
     setConfirmedNote(msg);
-    window.setTimeout(() => closeUnity(), 1200);
   };
 
   const handleReplanInsideUnity = async () => {

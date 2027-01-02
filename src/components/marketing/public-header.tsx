@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { CalendarClock, Compass, Layers, LogIn } from "lucide-react";
 import { Logo } from "@/components/shared/logo";
+import { InstallAppButton } from "@/components/InstallAppButton";
 import { useAuth } from "@/context/auth-context";
 import { getHomeRouteForRole } from "@/lib/permissions";
 import { cn } from "@/lib/utils";
@@ -54,8 +55,9 @@ export function PublicHeader() {
             </Link>
           </nav>
 
-          {/* Auth actions */}
-          <div className="flex items-center gap-2">
+          {/* Install & Auth actions */}
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            <InstallAppButton />
             {isSignedIn && profile ? (
               <Link
                 href={getHomeRouteForRole(profile.role)}
@@ -67,14 +69,16 @@ export function PublicHeader() {
               <>
                 <Link
                   href="/login"
-                  className="inline-flex h-10 items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-slate-body transition-colors hover:bg-surface-muted hover:text-slate-ink"
+                  aria-label="Sign in"
+                  title="Sign in"
+                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-xl px-2.5 text-sm font-medium text-slate-body transition-colors hover:bg-surface-muted hover:text-slate-ink sm:h-10 sm:px-3"
                 >
                   <LogIn className="h-4 w-4 sm:hidden" />
-                  <span>Sign in</span>
+                  <span className="hidden sm:inline">Sign in</span>
                 </Link>
                 <Link
                   href="/register"
-                  className="inline-flex h-10 items-center rounded-xl bg-sage-500 px-3.5 sm:px-4 text-sm font-medium text-white shadow-xs transition-colors hover:bg-sage-600 whitespace-nowrap"
+                  className="inline-flex h-9 items-center rounded-xl bg-sage-500 px-3 text-xs font-medium text-white shadow-xs transition-colors hover:bg-sage-600 sm:h-10 sm:px-4 sm:text-sm whitespace-nowrap"
                 >
                   Get started
                 </Link>

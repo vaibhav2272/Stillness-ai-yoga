@@ -273,14 +273,14 @@ export function buildDailySchedule(
       title: "College",
       subtitle:
         dayMode === "sunday"
-          ? "Automatically OFF on Sunday — protected Open Day"
-          : "Mon–Sat fixed college block",
+          ? "OFF today — open day (8h sleep lock stays protected)"
+          : "Mon–Sat college block (flexible — skip or reschedule by voice)",
       category: "routine",
       startTime: settings.collegeStart,
       endTime: settings.collegeEnd,
       durationMinutes: dayMode === "sunday" ? 0 : collegeDuration,
       offToday: dayMode === "sunday",
-      locked: dayMode === "college",
+      locked: false,
     },
     {
       id: "bath-2",

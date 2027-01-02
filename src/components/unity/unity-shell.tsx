@@ -15,7 +15,6 @@ import {
   MicOff,
   MoonStar,
   Settings,
-  ShieldAlert,
   Sparkles,
 } from "lucide-react";
 import { useStillness } from "@/context/unity-context";
@@ -52,7 +51,6 @@ export function UnityShell({ basePath, children }: UnityShellProps) {
     wakeWordStatus,
     toggleUnityWakeWord,
     openUnity,
-    openFocusShield,
   } = useStillness();
 
   const isMinimalHome =
@@ -147,15 +145,6 @@ export function UnityShell({ basePath, children }: UnityShellProps) {
                   <span>Ask Unity</span>
                 </button>
               )}
-
-              <button
-                type="button"
-                onClick={openFocusShield}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-rose-400/25 bg-rose-500/10 px-3 py-1.5 text-[11px] font-medium text-rose-200 transition hover:bg-rose-500/20"
-              >
-                <ShieldAlert className="h-3.5 w-3.5 text-rose-300" />
-                <span>Pause</span>
-              </button>
             </div>
           </div>
 

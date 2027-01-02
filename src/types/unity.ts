@@ -166,6 +166,31 @@ export interface BookReadingLog {
   pagesRead: number;
 }
 
+export type UpcomingEventType = "exam" | "outing" | "appointment" | "custom";
+
+export interface UpcomingEvent {
+  id: string;
+  date: string; // YYYY-MM-DD
+  title: string;
+  time?: string; // e.g. "16:00" or "all-day"
+  durationMinutes?: number;
+  type: UpcomingEventType;
+  createdAt: string;
+}
+
+export interface DailyHistorySnapshot {
+  date: string; // YYYY-MM-DD
+  dayMode: DayMode;
+  completedTasks: string[];
+  skippedOrShiftedTasks: string[];
+  remainingTimeActivities: string[];
+  collegeOff?: boolean;
+  noStudy?: boolean;
+  sleepHoursLocked: number; // always 8
+  note?: string;
+  updatedAt: string;
+}
+
 export interface DailyLog {
   date: string; // YYYY-MM-DD
   dayMode: DayMode;
@@ -188,6 +213,8 @@ export interface StillnessState {
   subjects: SyllabusSubject[];
   logs: DailyLog[]; // Rolling history (kept up to 30 days; last 7–14 sent to AI)
   latestPlan: AIPlanResult | null;
+  dailyHistory?: Record<string, DailyHistorySnapshot>; // Compact 2-year (730-day) memory keyed by YYYY-MM-DD
+  upcomingEvents?: UpcomingEvent[]; // Future exams, outings, appointments & custom plans
   lastUpdatedAt: string;
 }
 

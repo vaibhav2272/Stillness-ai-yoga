@@ -1,4 +1,12 @@
-import type { DailyLog, StillnessState, SyllabusSubject, UserSettings } from "@/types/unity";
+import type {
+  DailyHistorySnapshot,
+  DailyLog,
+  StillnessState,
+  SyllabusSubject,
+  UpcomingEvent,
+  UpcomingEventType,
+  UserSettings,
+} from "@/types/unity";
 import {
   DEFAULT_SETTINGS,
   INITIAL_SUBJECTS,
@@ -56,12 +64,80 @@ export function validateAndNormalizeState(input: unknown): StillnessState {
         .slice(-30)
     : [];
 
+  // Keep up to 730 daily history snapshots (2 full years), pruning older entries.
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - 730);
+  const cutoffKey = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, "0")}-${String(cutoff.getDate()).padStart(2, "0")}`;
+  const rawHistory =
+    obj.dailyHistory && typeof obj.dailyHistory === "object"
+      ? (obj.dailyHistory as Record<string, DailyHistorySnapshot>)
+      : {};
+  const prunedKeys = Object.keys(rawHistory)
+    .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k) && k >= cutoffKey && rawHistory[k])
+    .sort()
+    .slice(-730);
+  const dailyHistory: Record<string, DailyHistorySnapshot> = {};
+  for (const key of prunedKeys) {
+    const snap = rawHistory[key];
+    if (snap && typeof snap === "object") {
+      dailyHistory[key] = {
+        date: key,
+        dayMode: snap.dayMode === "sunday" ? "sunday" : "college",
+        completedTasks: Array.isArray(snap.completedTasks) ? snap.completedTasks.slice(0, 30) : [],
+        skippedOrShiftedTasks: Array.isArray(snap.skippedOrShiftedTasks) ? snap.skippedOrShiftedTasks.slice(0, 30) : [],
+        remainingTimeActivities: Array.isArray(snap.remainingTimeActivities) ? snap.remainingTimeActivities.slice(0, 15) : [],
+        collegeOff: Boolean(snap.collegeOff),
+        noStudy: Boolean(snap.noStudy),
+        sleepHoursLocked: 8,
+        note: typeof snap.note === "string" ? snap.note.slice(0, 240) : undefined,
+        updatedAt:
+          typeof snap.updatedAt === "string" ? snap.updatedAt : new Date().toISOString(),
+      };
+    }
+  }
+
+  const validEventTypes = new Set<UpcomingEventType>([
+    "exam",
+    "outing",
+    "appointment",
+    "custom",
+  ]);
+  const rawEvents = Array.isArray(obj.upcomingEvents) ? obj.upcomingEvents : [];
+  const upcomingEvents: UpcomingEvent[] = rawEvents
+    .filter(
+      (ev): ev is UpcomingEvent =>
+        Boolean(
+          ev &&
+            typeof ev === "object" &&
+            typeof ev.date === "string" &&
+            /^\d{4}-\d{2}-\d{2}$/.test(ev.date) &&
+            typeof ev.title === "string" &&
+            ev.title.trim().length > 0,
+        ),
+    )
+    .map((ev) => ({
+      id: typeof ev.id === "string" && ev.id ? ev.id : `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      date: ev.date,
+      title: ev.title.trim().slice(0, 120),
+      time: typeof ev.time === "string" && ev.time.trim() ? ev.time.trim().slice(0, 24) : undefined,
+      durationMinutes:
+        typeof ev.durationMinutes === "number" && Number.isFinite(ev.durationMinutes) && ev.durationMinutes > 0
+          ? Math.min(720, Math.round(ev.durationMinutes))
+          : undefined,
+      type: validEventTypes.has(ev.type) ? ev.type : "custom",
+      createdAt: typeof ev.createdAt === "string" ? ev.createdAt : new Date().toISOString(),
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date) || (a.time ?? "").localeCompare(b.time ?? ""))
+    .slice(0, 200);
+
   return {
     version: 1,
     settings,
     subjects,
     logs,
     latestPlan: obj.latestPlan ?? null,
+    dailyHistory,
+    upcomingEvents,
     lastUpdatedAt:
       typeof obj.lastUpdatedAt === "string"
         ? obj.lastUpdatedAt

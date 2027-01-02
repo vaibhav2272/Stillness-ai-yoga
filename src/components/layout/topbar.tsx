@@ -5,6 +5,7 @@ import { LogOut, Menu } from "lucide-react";
 import { Logo } from "@/components/shared/logo";
 import { RoleBadge } from "@/components/layout/role-badge";
 import { RolePreviewSwitcher } from "@/components/layout/role-preview-switcher";
+import { InstallAppButton } from "@/components/InstallAppButton";
 import type { UserProfile } from "@/types/auth";
 
 export interface TopbarProps {
@@ -51,7 +52,8 @@ export function Topbar({
         </span>
       </div>
 
-      <div className="flex items-center gap-2.5">
+      <div className="flex items-center gap-2">
+        <InstallAppButton />
         {showRolePreview && <RolePreviewSwitcher currentRole={user.role} />}
         {onLogout && (
           <button

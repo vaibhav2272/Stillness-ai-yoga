@@ -19,11 +19,14 @@ export interface UnityLiveCallbacks {
   onUserTranscript: (text: string) => void;
   onUnityTranscript: (text: string) => void;
   onToolCall: (call: UnityToolCall) => Promise<Record<string, unknown>>;
-  onFallbackNeeded: (reason: string) => void;
+  onError: (reason: string) => void;
 }
 
 const INPUT_TARGET_SAMPLE_RATE = 16000;
 const OUTPUT_SAMPLE_RATE = 24000;
+// Tuned so room noise / soft speaker bleed doesn't cut Unity off mid-sentence.
+const BARGE_IN_RMS_THRESHOLD = 0.62;
+const BARGE_IN_CONSECUTIVE_FRAMES = 3;
 
 function downsampleFloat32(
   input: Float32Array,
@@ -89,6 +92,14 @@ function computeRms(samples: Float32Array): number {
   return Math.min(1, Math.sqrt(sumSq / Math.max(1, samples.length)) * 3.8);
 }
 
+function getAudioContextCtor(): typeof AudioContext {
+  return (
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext })
+      .webkitAudioContext
+  );
+}
+
 type LiveSessionHandle = Awaited<ReturnType<GoogleGenAI["live"]["connect"]>>;
 
 export class UnityGeminiLiveClient {
@@ -103,13 +114,32 @@ export class UnityGeminiLiveClient {
   private nextPlayTime = 0;
   private muted = false;
   private closed = false;
+  private setupComplete = false;
   private speaking = false;
+  private bargeInFrames = 0;
   private userTranscriptBuffer = "";
   private unityTranscriptBuffer = "";
   private callbacks: UnityLiveCallbacks;
 
   constructor(callbacks: UnityLiveCallbacks) {
     this.callbacks = callbacks;
+  }
+
+  /**
+   * Call synchronously inside the user's click/tap gesture BEFORE any await
+   * so browsers unlock both microphone capture and HD audio playback immediately.
+   */
+  prepareAudioContexts(): void {
+    const AudioCtx = getAudioContextCtor();
+    if (!this.inputCtx || this.inputCtx.state === "closed") {
+      this.inputCtx = new AudioCtx();
+    }
+    if (!this.outputCtx || this.outputCtx.state === "closed") {
+      this.outputCtx = new AudioCtx({ sampleRate: OUTPUT_SAMPLE_RATE });
+    }
+    void this.inputCtx.resume().catch(() => undefined);
+    void this.outputCtx.resume().catch(() => undefined);
+    this.nextPlayTime = this.outputCtx.currentTime;
   }
 
   setMuted(muted: boolean) {
@@ -126,9 +156,10 @@ export class UnityGeminiLiveClient {
       }
     }
     this.activeSources.clear();
-    if (this.outputCtx) {
+    if (this.outputCtx && this.outputCtx.state !== "closed") {
       this.nextPlayTime = this.outputCtx.currentTime;
     }
+    this.bargeInFrames = 0;
     if (this.speaking) {
       this.speaking = false;
       this.callbacks.onStateChange("listening");
@@ -136,9 +167,9 @@ export class UnityGeminiLiveClient {
   }
 
   private queueAudioChunk(base64Pcm: string) {
-    if (!this.outputCtx || this.closed) return;
+    if (!this.outputCtx || this.outputCtx.state === "closed" || this.closed) return;
     if (this.outputCtx.state === "suspended") {
-      void this.outputCtx.resume();
+      void this.outputCtx.resume().catch(() => undefined);
     }
 
     const floats = base64Pcm16ToFloat32(base64Pcm);
@@ -168,6 +199,7 @@ export class UnityGeminiLiveClient {
       this.activeSources.delete(source);
       if (this.activeSources.size === 0 && !this.closed) {
         this.speaking = false;
+        this.bargeInFrames = 0;
         this.callbacks.onStateChange("listening");
       }
     };
@@ -177,10 +209,14 @@ export class UnityGeminiLiveClient {
 
   async connect(token: string, model: string): Promise<void> {
     this.closed = false;
+    this.setupComplete = false;
+    this.bargeInFrames = 0;
     this.callbacks.onStateChange("connecting");
 
     try {
-      // Request microphone access with echo cancellation so speaker audio doesn't trigger barge-in.
+      // Reuse gesture-unlocked AudioContexts (or create now if caller skipped prepare).
+      this.prepareAudioContexts();
+
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error("Microphone API is unavailable in this browser.");
       }
@@ -201,15 +237,19 @@ export class UnityGeminiLiveClient {
       }
       this.micStream = stream;
 
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.inputCtx = new AudioCtx();
-      this.outputCtx = new AudioCtx({ sampleRate: OUTPUT_SAMPLE_RATE });
-      this.nextPlayTime = this.outputCtx.currentTime;
-
       const ai = new GoogleGenAI({
         apiKey: token,
         httpOptions: { apiVersion: "v1alpha" },
       });
+
+      let fatalErrorReported = false;
+      const reportError = (message: string) => {
+        if (this.closed || fatalErrorReported) return;
+        fatalErrorReported = true;
+        console.error("[unity/live-client]", message);
+        this.disconnect();
+        this.callbacks.onError(message);
+      };
 
       const session = await ai.live.connect({
         model,
@@ -218,51 +258,72 @@ export class UnityGeminiLiveClient {
         },
         callbacks: {
           onopen: () => {
-            if (!this.closed) {
-              this.callbacks.onStateChange("listening");
-            }
+            console.info("[unity/live-client] WebSocket opened for model:", model);
           },
           onmessage: (message: LiveServerMessage) => {
             void this.handleServerMessage(message);
           },
           onerror: (event) => {
-            if (this.closed) return;
-            const msg =
+            const detail =
               event instanceof ErrorEvent
-                ? event.message || "Live audio connection error."
-                : "Live audio connection interrupted.";
-            this.callbacks.onFallbackNeeded(msg);
+                ? event.message || "WebSocket error"
+                : "WebSocket connection interrupted";
+            reportError(`Live WebSocket error: ${detail}`);
           },
-          onclose: () => {
+          onclose: (event) => {
+            const closeEvent = event as CloseEvent | undefined;
+            const code = closeEvent?.code ?? 0;
+            const reason = closeEvent?.reason?.trim() || "";
+            console.info(
+              `[unity/live-client] WebSocket closed (code=${code}, reason="${reason}")`,
+            );
             if (!this.closed) {
-              this.callbacks.onStateChange("idle");
+              if (code && code !== 1000) {
+                reportError(
+                  `WebSocket closed (code ${code}${reason ? `: ${reason}` : ""})`,
+                );
+              } else {
+                this.disconnect();
+              }
             }
           },
         },
       });
 
-      if (this.closed) {
+      if (this.closed || !this.inputCtx) {
         session.close();
         return;
       }
       this.session = session;
 
-      // Stream PCM16 mic frames into Gemini Live
+      // Resume again right before attaching the mic graph
+      if (this.inputCtx.state === "suspended") {
+        await this.inputCtx.resume().catch(() => undefined);
+      }
+
+      // Stream PCM16 mic frames into Gemini Live AFTER setupComplete arrives
       const source = this.inputCtx.createMediaStreamSource(stream);
       const processor = this.inputCtx.createScriptProcessor(2048, 1, 1);
       this.sourceNode = source;
       this.processor = processor;
 
       processor.onaudioprocess = (event) => {
-        if (this.closed || !this.session || this.muted) return;
+        if (this.closed || !this.session || !this.setupComplete || this.muted) {
+          return;
+        }
         const inputData = event.inputBuffer.getChannelData(0);
         const rms = computeRms(inputData);
 
         if (!this.speaking) {
+          this.bargeInFrames = 0;
           this.callbacks.onAudioLevel(rms);
-        } else if (rms > 0.34) {
-          // Instant local barge-in when user starts speaking over Unity.
-          this.stopPlaybackQueue();
+        } else if (rms > BARGE_IN_RMS_THRESHOLD) {
+          this.bargeInFrames += 1;
+          if (this.bargeInFrames >= BARGE_IN_CONSECUTIVE_FRAMES) {
+            this.stopPlaybackQueue();
+          }
+        } else {
+          this.bargeInFrames = 0;
         }
 
         const downsampled = downsampleFloat32(
@@ -296,13 +357,20 @@ export class UnityGeminiLiveClient {
         err instanceof Error
           ? err.message
           : "Could not start Gemini Live audio session.";
+      console.error("[unity/live-client] connect failed:", reason);
       this.disconnect();
-      this.callbacks.onFallbackNeeded(reason);
+      this.callbacks.onError(reason);
     }
   }
 
   private async handleServerMessage(message: LiveServerMessage) {
     if (this.closed) return;
+
+    if (message.setupComplete && !this.setupComplete) {
+      this.setupComplete = true;
+      console.info("[unity/live-client] setupComplete received — mic streaming live.");
+      this.callbacks.onStateChange("listening");
+    }
 
     const serverContent = message.serverContent;
     if (serverContent) {
@@ -341,11 +409,20 @@ export class UnityGeminiLiveClient {
       const responses = [];
       for (const call of calls) {
         if (!call.name) continue;
-        const result = await this.callbacks.onToolCall({
-          id: call.id ?? `${call.name}-${Date.now()}`,
-          name: call.name,
-          args: (call.args as Record<string, unknown>) ?? {},
-        });
+        let result: Record<string, unknown>;
+        try {
+          result = await this.callbacks.onToolCall({
+            id: call.id ?? `${call.name}-${Date.now()}`,
+            name: call.name,
+            args: (call.args as Record<string, unknown>) ?? {},
+          });
+        } catch (err) {
+          result = {
+            ok: false,
+            error: err instanceof Error ? err.message : "Tool execution failed.",
+          };
+        }
+        console.info("[unity/live-client] toolResponse:", call.name, result);
         responses.push({
           id: call.id,
           name: call.name,
@@ -354,13 +431,18 @@ export class UnityGeminiLiveClient {
       }
 
       if (responses.length > 0 && this.session && !this.closed) {
-        this.session.sendToolResponse({ functionResponses: responses });
+        try {
+          this.session.sendToolResponse({ functionResponses: responses });
+        } catch (err) {
+          console.error("[unity/live-client] sendToolResponse failed:", err);
+        }
       }
     }
   }
 
   disconnect() {
     this.closed = true;
+    this.setupComplete = false;
     this.stopPlaybackQueue();
 
     if (this.processor) {
@@ -399,12 +481,12 @@ export class UnityGeminiLiveClient {
     }
 
     if (this.inputCtx) {
-      void this.inputCtx.close();
+      void this.inputCtx.close().catch(() => undefined);
       this.inputCtx = null;
     }
 
     if (this.outputCtx) {
-      void this.outputCtx.close();
+      void this.outputCtx.close().catch(() => undefined);
       this.outputCtx = null;
     }
 

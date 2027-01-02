@@ -5,6 +5,12 @@ export const siteConfig = {
   tagline: "Calm, AI-guided yoga and mindful movement for clients and coaches.",
   description:
     "Responsive AI yoga and exercise platform supporting clients, approved coaches, and admin governance.",
+  /**
+   * Optional direct Android APK download URL.
+   * Drop your built APK into public/downloads/unity.apk or set
+   * NEXT_PUBLIC_ANDROID_APK_URL (e.g. a GitHub Releases .apk URL).
+   */
+  androidApkUrl: process.env.NEXT_PUBLIC_ANDROID_APK_URL || "/downloads/unity.apk",
 } as const;
 
 export const ROLE_LABELS: Record<Role, string> = {
