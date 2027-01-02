@@ -13,8 +13,8 @@ import android.content.res.AssetManager;
 import android.media.MediaPlayer;
 import android.os.Build;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.IBinder;
-import android.os.Looper;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
@@ -28,8 +28,6 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.Locale;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 import org.vosk.Model;
@@ -38,16 +36,14 @@ import org.vosk.android.RecognitionListener;
 import org.vosk.android.SpeechService;
 
 /**
- * Real continuous offline wake-word Foreground Service powered by Vosk Android
- * (no API key required). Listens strictly for "unity" using grammar ["unity", "[unk]"].
+ * Real continuous offline wake-word Foreground Service powered by Vosk Android.
+ * Runs ALL Vosk model loading, Recognizer, and SpeechService operations strictly
+ * on a SINGLE dedicated HandlerThread (Vosk is not thread-safe!).
  *
- * Model resolution order:
- *   1. Already unpacked filesDir/model-unity (instant offline start)
- *   2. Bundled APK assets/model-unity (copied once — 100% offline from first launch!)
- *   3. One-time fallback download of vosk-model-small-en-in-0.4.zip (only if built without CI step)
- *
- * Cleanly stops & releases the microphone on ACTION_PAUSE during Gemini Live HD handoff
- * and restarts on ACTION_START when the live voice session ends.
+ * Uses restricted grammar ["unity", "[unk]"] for low CPU/battery usage.
+ * On recognizing "unity", plays R.raw.ting_tong (debounced 2.5s) and immediately
+ * brings MainActivity to the front with intent extra autoStartVoice=true so
+ * Gemini Live HD starts automatically (or offline.html opens if offline).
  */
 public class UnityWakeWordService extends Service implements RecognitionListener {
     private static final String TAG = "UnityWakeWordService";
@@ -56,6 +52,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     public static final String ACTION_PAUSE = "com.vaibhav.stillnessunity.ACTION_PAUSE_WAKE";
     public static final String ACTION_STOP = "com.vaibhav.stillnessunity.ACTION_STOP_WAKE";
     public static final String ACTION_WAKE_TRIGGERED = "com.vaibhav.stillnessunity.ACTION_WAKE_TRIGGERED";
+    public static final String EXTRA_AUTO_START_VOICE = "autoStartVoice";
 
     private static final String CHANNEL_ID = "unity-wake-service";
     private static final int NOTIFICATION_ID = 4101;
@@ -65,19 +62,21 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     private static final String FALLBACK_MODEL_ZIP_URL =
         "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip";
 
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    // Single dedicated thread for ALL Vosk operations (not thread-safe).
+    private HandlerThread voskThread;
+    private Handler voskHandler;
+
     private volatile boolean isPausedForLive = false;
-    private volatile boolean isInitializing = false;
     private volatile boolean isDestroyed = false;
     private long lastWakeLaunchMs = 0L;
 
+    // Accessed exclusively on voskHandler thread.
     private Model model;
     private SpeechService speechService;
 
     private final Runnable retryListenTask = () -> {
         if (!isPausedForLive && !isDestroyed && model != null && speechService == null) {
-            startSpeechService();
+            startSpeechServiceOnVoskThread();
         }
     };
 
@@ -85,6 +84,9 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     public void onCreate() {
         super.onCreate();
         isDestroyed = false;
+        voskThread = new HandlerThread("VoskWakeThread");
+        voskThread.start();
+        voskHandler = new Handler(voskThread.getLooper());
         ensureChannel();
     }
 
@@ -93,9 +95,11 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         String action = intent != null ? intent.getAction() : ACTION_START;
 
         if (ACTION_STOP.equals(action)) {
-            mainHandler.removeCallbacks(retryListenTask);
-            stopListeningEngine();
-            releaseModel();
+            voskHandler.removeCallbacks(retryListenTask);
+            voskHandler.post(() -> {
+                stopListeningOnVoskThread();
+                releaseModelOnVoskThread();
+            });
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
@@ -107,10 +111,9 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         }
 
         if (ACTION_PAUSE.equals(action)) {
-            // Cleanly stop Vosk & release the mic so Gemini Live HD owns audio exclusively.
             isPausedForLive = true;
-            mainHandler.removeCallbacks(retryListenTask);
-            stopListeningEngine();
+            voskHandler.removeCallbacks(retryListenTask);
+            voskHandler.post(this::stopListeningOnVoskThread);
             updateNotification("Unity Live is active");
             return START_STICKY;
         }
@@ -135,61 +138,88 @@ public class UnityWakeWordService extends Service implements RecognitionListener
             startForeground(NOTIFICATION_ID, note);
         }
 
-        startOrLoadVoskAsync();
+        voskHandler.post(this::ensureModelAndStartOnVoskThread);
         return START_STICKY;
     }
 
-    private void startOrLoadVoskAsync() {
+    private void ensureModelAndStartOnVoskThread() {
         if (isPausedForLive || isDestroyed) return;
         if (speechService != null) return;
         if (model != null) {
-            startSpeechService();
+            startSpeechServiceOnVoskThread();
             return;
         }
-        if (isInitializing) return;
-        isInitializing = true;
 
-        executor.execute(() -> {
-            try {
-                File modelDir = new File(getFilesDir(), ASSET_MODEL_DIR);
+        try {
+            File modelDir = new File(getFilesDir(), ASSET_MODEL_DIR);
 
-                // 1) Try copying pre-bundled APK assets/model-unity on first launch (100% offline!).
-                if (!isValidModelDir(modelDir)) {
-                    if (hasBundledAssetModel()) {
-                        updateNotification("Unpacking offline \"Unity\" wake-word model…");
-                        deleteRecursive(modelDir);
-                        copyAssetFolder(getAssets(), ASSET_MODEL_DIR, modelDir);
-                    }
-                }
-
-                // 2) Fallback: download once only if APK was built locally without bundled assets.
-                if (!isValidModelDir(modelDir)) {
-                    updateNotification("Downloading offline \"Unity\" wake-word model…");
-                    downloadAndExtractModel(modelDir);
-                }
-
-                if (isDestroyed || isPausedForLive) {
-                    isInitializing = false;
-                    return;
-                }
-
-                if (!isValidModelDir(modelDir)) {
-                    updateNotification("Unity wake word waiting for model");
-                    isInitializing = false;
-                    return;
-                }
-
-                model = new Model(modelDir.getAbsolutePath());
-                isInitializing = false;
-                if (!isPausedForLive && !isDestroyed) {
-                    startSpeechService();
-                }
-            } catch (Exception ex) {
-                Log.w(TAG, "Vosk model setup failed: " + ex.getMessage());
-                isInitializing = false;
-                updateNotification("Unity wake word active (retry pending)");
+            // 1) Pre-bundled APK assets/model-unity (100% offline from first launch).
+            if (!isValidModelDir(modelDir) && hasBundledAssetModel()) {
+                updateNotification("Unpacking offline \"Unity\" wake-word model…");
+                deleteRecursive(modelDir);
+                copyAssetFolder(getAssets(), ASSET_MODEL_DIR, modelDir);
             }
-        });
+
+            // 2) Fallback one-time download only if built locally without CI bundling.
+            if (!isValidModelDir(modelDir)) {
+                updateNotification("Downloading offline \"Unity\" wake-word model…");
+                downloadAndExtractModel(modelDir);
+            }
+
+            if (isDestroyed || isPausedForLive) return;
+
+            if (!isValidModelDir(modelDir)) {
+                updateNotification("Unity wake word waiting for model");
+                return;
+            }
+
+            model = new Model(modelDir.getAbsolutePath());
+            if (!isPausedForLive && !isDestroyed) {
+                startSpeechServiceOnVoskThread();
+            }
+        } catch (Exception ex) {
+            Log.w(TAG, "Vosk model setup failed: " + ex.getMessage());
+            updateNotification("Unity wake word active (retry pending)");
+        }
+    }
+
+    private void startSpeechServiceOnVoskThread() {
+        if (model == null || isPausedForLive || isDestroyed) return;
+        voskHandler.removeCallbacks(retryListenTask);
+        stopListeningOnVoskThread();
+        try {
+            Recognizer recognizer = new Recognizer(model, SAMPLE_RATE, WAKE_GRAMMAR);
+            speechService = new SpeechService(recognizer, SAMPLE_RATE);
+            speechService.startListening(this);
+            updateNotification("Unity wake word active");
+        } catch (Exception ex) {
+            Log.w(TAG, "Failed to start Vosk SpeechService: " + ex.getMessage());
+            speechService = null;
+            voskHandler.postDelayed(retryListenTask, 2500L);
+        }
+    }
+
+    private void stopListeningOnVoskThread() {
+        if (speechService != null) {
+            try {
+                speechService.stop();
+                speechService.shutdown();
+            } catch (Exception ignored) {
+                // Safe cleanup
+            }
+            speechService = null;
+        }
+    }
+
+    private void releaseModelOnVoskThread() {
+        if (model != null) {
+            try {
+                model.close();
+            } catch (Exception ignored) {
+                // Safe cleanup
+            }
+            model = null;
+        }
     }
 
     private boolean isValidModelDir(File dir) {
@@ -312,45 +342,6 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         file.delete();
     }
 
-    private synchronized void startSpeechService() {
-        if (model == null || isPausedForLive || isDestroyed) return;
-        mainHandler.removeCallbacks(retryListenTask);
-        stopListeningEngine();
-        try {
-            Recognizer recognizer = new Recognizer(model, SAMPLE_RATE, WAKE_GRAMMAR);
-            speechService = new SpeechService(recognizer, SAMPLE_RATE);
-            speechService.startListening(this);
-            updateNotification("Unity wake word active");
-        } catch (Exception ex) {
-            Log.w(TAG, "Failed to start Vosk SpeechService: " + ex.getMessage());
-            speechService = null;
-            mainHandler.postDelayed(retryListenTask, 2500L);
-        }
-    }
-
-    private synchronized void stopListeningEngine() {
-        if (speechService != null) {
-            try {
-                speechService.stop();
-                speechService.shutdown();
-            } catch (Exception ignored) {
-                // Safe cleanup
-            }
-            speechService = null;
-        }
-    }
-
-    private synchronized void releaseModel() {
-        if (model != null) {
-            try {
-                model.close();
-            } catch (Exception ignored) {
-                // Safe cleanup
-            }
-            model = null;
-        }
-    }
-
     private void checkForUnityKeyword(String hypothesisJson) {
         if (isPausedForLive || hypothesisJson == null) return;
         String lower = hypothesisJson.toLowerCase(Locale.ROOT);
@@ -377,24 +368,25 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     @Override
     public void onError(Exception exception) {
         Log.w(TAG, "Vosk recognition error: " + (exception != null ? exception.getMessage() : "unknown"));
-        // Recover automatically after brief mic interruption unless paused for Gemini Live.
         if (!isPausedForLive && !isDestroyed) {
-            stopListeningEngine();
-            mainHandler.removeCallbacks(retryListenTask);
-            mainHandler.postDelayed(retryListenTask, 2000L);
+            voskHandler.post(() -> {
+                stopListeningOnVoskThread();
+                voskHandler.removeCallbacks(retryListenTask);
+                voskHandler.postDelayed(retryListenTask, 2000L);
+            });
         }
     }
 
     @Override
     public void onTimeout() {
         if (!isPausedForLive && !isDestroyed) {
-            startSpeechService();
+            voskHandler.post(this::startSpeechServiceOnVoskThread);
         }
     }
 
     /**
-     * Plays the bundled native ting_tong chime and brings MainActivity forward
-     * (loading offline.html automatically when offline). Debounced 2.5s.
+     * Plays R.raw.ting_tong (debounced 2.5s), pauses Vosk mic so Gemini Live can
+     * claim it cleanly, and brings MainActivity forward with autoStartVoice=true.
      */
     private void handleWakeTriggered() {
         long now = System.currentTimeMillis();
@@ -402,6 +394,11 @@ public class UnityWakeWordService extends Service implements RecognitionListener
             return;
         }
         lastWakeLaunchMs = now;
+
+        // Pause Vosk immediately so it releases AudioRecord before Gemini Live opens the mic.
+        isPausedForLive = true;
+        voskHandler.removeCallbacks(retryListenTask);
+        voskHandler.post(this::stopListeningOnVoskThread);
 
         try {
             MediaPlayer mp = MediaPlayer.create(this, R.raw.ting_tong);
@@ -420,6 +417,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         try {
             Intent openIntent = new Intent(this, MainActivity.class);
             openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            openIntent.putExtra(EXTRA_AUTO_START_VOICE, true);
             openIntent.putExtra("wake_triggered", true);
             startActivity(openIntent);
         } catch (Exception ignored) {
@@ -468,10 +466,16 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     @Override
     public void onDestroy() {
         isDestroyed = true;
-        mainHandler.removeCallbacks(retryListenTask);
-        stopListeningEngine();
-        releaseModel();
-        executor.shutdownNow();
+        if (voskHandler != null) {
+            voskHandler.removeCallbacks(retryListenTask);
+            voskHandler.post(() -> {
+                stopListeningOnVoskThread();
+                releaseModelOnVoskThread();
+            });
+        }
+        if (voskThread != null) {
+            voskThread.quitSafely();
+        }
         super.onDestroy();
     }
 

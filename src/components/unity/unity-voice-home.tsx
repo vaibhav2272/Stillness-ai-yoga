@@ -23,8 +23,10 @@ import {
 } from "@/lib/unity/live-client";
 import {
   PERSISTENT_CHECKIN_INTERVAL_MS,
+  consumeNativeAutoStartVoice,
   findDueImportantCheckIn,
   fireTaskNotification,
+  listenForCheckInActions,
   pauseNativeWakeWordForLive,
   resumeNativeWakeWordAfterLive,
   scheduleNativeDayNotifications,
@@ -260,6 +262,32 @@ export function UnityVoiceHome() {
   useEffect(() => {
     return () => stopCheckInLoop();
   }, [stopCheckInLoop]);
+
+  // Handle inline notification button taps (Going / Delay 15m / Skip) immediately.
+  useEffect(() => {
+    if (!hydrated) return;
+    return listenForCheckInActions((action) => {
+      stopCheckInLoop();
+      if (activeCheckIn) {
+        handledCheckInsRef.current.add(activeCheckIn.key);
+      }
+      const res = recordCheckInOutcome({
+        title: action.title,
+        outcome: action.outcome,
+        delayMinutes: action.delayMinutes,
+        isCollege: action.isCollege,
+      });
+      latestStateRef.current = res.snapshot;
+      setActiveCheckIn(null);
+      if (action.outcome === "delayed") {
+        const waitMs = Math.max(1, action.delayMinutes ?? 15) * 60 * 1000;
+        const msg = `${action.title} ka time ho gaya — shuru kar rahe ho kya?`;
+        window.setTimeout(() => {
+          void fireTaskNotification(`Unity Check-In: ${action.title}`, msg, true);
+        }, waitMs);
+      }
+    });
+  }, [hydrated, activeCheckIn, recordCheckInOutcome, stopCheckInLoop]);
 
   const stopFallbackListening = useCallback(() => {
     if (recRef.current) {
@@ -991,6 +1019,8 @@ export function UnityVoiceHome() {
     startFallbackListeningRef.current = startFallbackListening;
   }, [startFallbackListening]);
 
+  const startGeminiLiveSessionRef = useRef<() => Promise<void>>(async () => {});
+
   // Primary Orb Action: true real-time Gemini Live voice session (no silent robotic fallback)
   const startGeminiLiveSession = useCallback(async () => {
     setErrorText(null);
@@ -1109,6 +1139,34 @@ export function UnityVoiceHome() {
     todaySchedule.libraryWindowMinutes,
     unityLang,
   ]);
+
+  useEffect(() => {
+    startGeminiLiveSessionRef.current = startGeminiLiveSession;
+  }, [startGeminiLiveSession]);
+
+  // Auto-start Gemini Live HD whenever native "Unity" wake word launches MainActivity
+  // with autoStartVoice=true (on initial mount, on resume, or via onNewIntent JS event).
+  useEffect(() => {
+    if (!hydrated) return;
+    const maybeAutoStart = () => {
+      if (!consumeNativeAutoStartVoice()) return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+      if (liveClientRef.current) return;
+      window.setTimeout(() => {
+        if (!liveClientRef.current) {
+          void startGeminiLiveSessionRef.current();
+        }
+      }, 280);
+    };
+
+    maybeAutoStart();
+    window.addEventListener("unity:auto-start-voice", maybeAutoStart);
+    document.addEventListener("visibilitychange", maybeAutoStart);
+    return () => {
+      window.removeEventListener("unity:auto-start-voice", maybeAutoStart);
+      document.removeEventListener("visibilitychange", maybeAutoStart);
+    };
+  }, [hydrated]);
 
   const handleOrbClick = () => {
     if (liveModeActive) {

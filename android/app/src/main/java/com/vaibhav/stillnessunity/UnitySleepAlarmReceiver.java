@@ -1,6 +1,7 @@
 package com.vaibhav.stillnessunity;
 
 import android.app.AlarmManager;
+import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
@@ -16,11 +17,14 @@ import androidx.core.app.NotificationCompat;
 import java.util.Calendar;
 
 /**
- * Fires daily Sleep Lock bedtime (21:30) and morning wake (05:30) alarms
- * with the custom "ting-tong" chime even when the screen is locked.
+ * Creates both high-importance heads-up channels ("unity-chime" and
+ * "unity-important", VISIBILITY_PUBLIC + vibration + R.raw.ting_tong) and
+ * fires daily Sleep Lock bedtime (21:30) and morning wake (05:30) alarms
+ * even when the screen is locked or offline.
  */
 public class UnitySleepAlarmReceiver extends BroadcastReceiver {
     public static final String CHIME_CHANNEL_ID = "unity-chime";
+    public static final String IMPORTANT_CHANNEL_ID = "unity-important";
     public static final String EXTRA_KIND = "alarm_kind";
     public static final String KIND_BEDTIME = "bedtime";
     public static final String KIND_WAKE = "wake";
@@ -32,7 +36,7 @@ public class UnitySleepAlarmReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         String kind = intent != null ? intent.getStringExtra(EXTRA_KIND) : KIND_BEDTIME;
-        ensureChimeChannel(context);
+        ensureNotificationChannels(context);
 
         boolean isWake = KIND_WAKE.equals(kind);
         String title = isWake ? "Unity — Good Morning (05:30)" : "Unity — 8h Sleep Lock";
@@ -41,6 +45,10 @@ public class UnitySleepAlarmReceiver extends BroadcastReceiver {
             : "Strict 8-hour Sleep Lock time. Screen off aur restful sleep.";
 
         Intent openIntent = new Intent(context, MainActivity.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        if (isWake) {
+            openIntent.putExtra("autoStartVoice", true);
+        }
         PendingIntent contentPi = PendingIntent.getActivity(
             context,
             isWake ? REQ_WAKE : REQ_BEDTIME,
@@ -48,12 +56,13 @@ public class UnitySleepAlarmReceiver extends BroadcastReceiver {
             PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT
         );
 
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHIME_CHANNEL_ID)
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, IMPORTANT_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(title)
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setAutoCancel(true)
             .setContentIntent(contentPi);
 
@@ -70,17 +79,13 @@ public class UnitySleepAlarmReceiver extends BroadcastReceiver {
     }
 
     public static void ensureChimeChannel(Context context) {
+        ensureNotificationChannels(context);
+    }
+
+    public static void ensureNotificationChannels(Context context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
         NotificationManager nm = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm == null) return;
-
-        NotificationChannel channel = new NotificationChannel(
-            CHIME_CHANNEL_ID,
-            "Unity Task Chime",
-            NotificationManager.IMPORTANCE_HIGH
-        );
-        channel.setDescription("Pleasant ting-tong reminders for tasks and strict 8h Sleep Lock.");
-        channel.enableVibration(true);
 
         Uri soundUri = Uri.parse(
             ContentResolver.SCHEME_ANDROID_RESOURCE + "://" + context.getPackageName() + "/raw/ting_tong"
@@ -89,9 +94,33 @@ public class UnitySleepAlarmReceiver extends BroadcastReceiver {
             .setUsage(AudioAttributes.USAGE_NOTIFICATION)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build();
-        channel.setSound(soundUri, attrs);
+        long[] vibPattern = new long[]{0, 220, 120, 220};
 
-        nm.createNotificationChannel(channel);
+        // 1) Normal task heads-up chime channel
+        NotificationChannel chime = new NotificationChannel(
+            CHIME_CHANNEL_ID,
+            "Unity Task Chime",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        chime.setDescription("Clean ting-tong heads-up reminders for everyday tasks.");
+        chime.enableVibration(true);
+        chime.setVibrationPattern(vibPattern);
+        chime.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        chime.setSound(soundUri, attrs);
+        nm.createNotificationChannel(chime);
+
+        // 2) Important task check-in channel (College, exams, Sleep Lock)
+        NotificationChannel important = new NotificationChannel(
+            IMPORTANT_CHANNEL_ID,
+            "Unity Important Check-Ins",
+            NotificationManager.IMPORTANCE_HIGH
+        );
+        important.setDescription("Persistent heads-up check-ins for College, exams, and 8h Sleep Lock.");
+        important.enableVibration(true);
+        important.setVibrationPattern(new long[]{0, 300, 140, 300, 140, 250});
+        important.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
+        important.setSound(soundUri, attrs);
+        nm.createNotificationChannel(important);
     }
 
     public static void scheduleDailyAlarms(Context context, String bedtime, String wakeTime) {

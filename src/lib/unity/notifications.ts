@@ -4,9 +4,26 @@ import type { PlannedTask, RoutineBlock, UpcomingEvent } from "@/types/unity";
 import { parseTimeToMinutes } from "@/lib/unity/schedule";
 
 export const UNITY_CHIME_CHANNEL_ID = "unity-chime";
+export const UNITY_IMPORTANT_CHANNEL_ID = "unity-important";
+export const UNITY_IMPORTANT_ACTION_TYPE_ID = "UNITY_IMPORTANT_CHECKIN";
 export const PERSISTENT_CHECKIN_INTERVAL_MS = 3 * 60 * 1000; // ~3 minutes
 
+export interface PendingCheckInAction {
+  title: string;
+  outcome: "going" | "skipped" | "delayed";
+  delayMinutes?: number;
+  isCollege?: boolean;
+}
+
 interface UnityNativeBridge {
+  consumeAutoStartVoice?: () => boolean;
+  consumePendingCheckInAction?: () => string;
+  postImportantCheckIn?: (
+    notificationId: number,
+    title: string,
+    body: string,
+    isCollege: boolean,
+  ) => void;
   pauseWakeWordService?: () => void;
   resumeWakeWordService?: () => void;
   isIgnoringBatteryOptimizations?: () => boolean;
@@ -29,11 +46,43 @@ function getUnityNativeBridge(): UnityNativeBridge | null {
   return win.UnityNative ?? null;
 }
 
+export function consumeNativeAutoStartVoice(): boolean {
+  try {
+    return Boolean(getUnityNativeBridge()?.consumeAutoStartVoice?.());
+  } catch {
+    return false;
+  }
+}
+
+export function consumePendingNativeCheckInAction(): PendingCheckInAction | null {
+  try {
+    const raw = getUnityNativeBridge()?.consumePendingCheckInAction?.();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingCheckInAction>;
+    if (!parsed || typeof parsed.title !== "string") return null;
+    const outcome: PendingCheckInAction["outcome"] =
+      parsed.outcome === "skipped" || parsed.outcome === "delayed"
+        ? parsed.outcome
+        : "going";
+    return {
+      title: parsed.title,
+      outcome,
+      delayMinutes:
+        typeof parsed.delayMinutes === "number" && parsed.delayMinutes > 0
+          ? Math.round(parsed.delayMinutes)
+          : undefined,
+      isCollege: Boolean(parsed.isCollege),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function pauseNativeWakeWordForLive(): void {
   try {
     getUnityNativeBridge()?.pauseWakeWordService?.();
   } catch {
-    // Ignore when running outside native Android APK.
+    // Ignore outside native Android APK.
   }
 }
 
@@ -41,7 +90,7 @@ export function resumeNativeWakeWordAfterLive(): void {
   try {
     getUnityNativeBridge()?.resumeWakeWordService?.();
   } catch {
-    // Ignore when running outside native Android APK.
+    // Ignore outside native Android APK.
   }
 }
 
@@ -49,7 +98,7 @@ export function syncNativeSleepAlarms(bedtime: string, wakeTime: string): void {
   try {
     getUnityNativeBridge()?.scheduleSleepAlarms?.(bedtime, wakeTime);
   } catch {
-    // Ignore when running outside native Android APK.
+    // Ignore outside native Android APK.
   }
 }
 
@@ -57,7 +106,7 @@ export function requestNativeBatteryExemption(): void {
   try {
     getUnityNativeBridge()?.requestBatteryOptimizationExemption?.();
   } catch {
-    // Ignore when running outside native Android APK.
+    // Ignore outside native Android APK.
   }
 }
 
@@ -65,7 +114,7 @@ export function openNativeOverlaySettings(): void {
   try {
     getUnityNativeBridge()?.openOverlaySettings?.();
   } catch {
-    // Ignore when running outside native Android APK.
+    // Ignore outside native Android APK.
   }
 }
 
@@ -73,12 +122,63 @@ export function setNativeFocusShieldEnabled(enabled: boolean): void {
   try {
     getUnityNativeBridge()?.setFocusShieldEnabled?.(enabled);
   } catch {
-    // Ignore when running outside native Android APK.
+    // Ignore outside native Android APK.
   }
 }
 
 /**
- * Plays a gentle two-tone "ting-tong" chime via Web Audio API (no external audio file needed).
+ * Listens for inline notification button taps ("Going / Starting", "Delay 15m", "Skip")
+ * from both native Android NotificationCompat.Action broadcasts and Capacitor LocalNotifications.
+ */
+export function listenForCheckInActions(
+  onAction: (action: PendingCheckInAction) => void,
+): () => void {
+  if (typeof window === "undefined") return () => {};
+
+  const drainPending = () => {
+    const pending = consumePendingNativeCheckInAction();
+    if (pending) onAction(pending);
+  };
+
+  window.addEventListener("unity:checkin-action", drainPending);
+  drainPending();
+
+  let removeCapListener: (() => void) | null = null;
+  if (Capacitor.isNativePlatform()) {
+    void LocalNotifications.addListener(
+      "localNotificationActionPerformed",
+      (event) => {
+        const extra = (event.notification?.extra ?? {}) as {
+          title?: string;
+          isCollege?: boolean;
+        };
+        const title = extra.title || event.notification?.title || "Task";
+        const isCollege = Boolean(extra.isCollege || /\bcollege\b/i.test(title));
+        const actionId = event.actionId;
+
+        if (actionId === "going") {
+          onAction({ title, outcome: "going", isCollege });
+        } else if (actionId === "delay") {
+          onAction({ title, outcome: "delayed", delayMinutes: 15, isCollege });
+        } else if (actionId === "skip") {
+          onAction({ title, outcome: "skipped", isCollege });
+        }
+      },
+    ).then((handle) => {
+      removeCapListener = () => {
+        void handle.remove();
+      };
+    });
+  }
+
+  return () => {
+    window.removeEventListener("unity:checkin-action", drainPending);
+    removeCapListener?.();
+  };
+}
+
+/**
+ * Plays a gentle two-tone "ting-tong" chime via Web Audio API.
  */
 export function playTingTongChime(): void {
   if (typeof window === "undefined") return;
@@ -105,8 +205,8 @@ export function playTingTongChime(): void {
       osc.stop(now + startOffset + dur + 0.02);
     };
 
-    ring(880, 0.0, 0.48, 0.16); // "ting"
-    ring(659.25, 0.25, 0.62, 0.18); // "tong"
+    ring(880, 0.0, 0.48, 0.16);
+    ring(659.25, 0.25, 0.62, 0.18);
 
     window.setTimeout(() => {
       void ctx.close().catch(() => undefined);
@@ -116,8 +216,12 @@ export function playTingTongChime(): void {
   }
 }
 
+let channelsInitialized = false;
+
 /**
- * Ensures the native Android `unity-chime` notification channel exists and requests permission.
+ * Creates both high-importance Android heads-up notification channels
+ * (`unity-chime` and `unity-important`, VISIBILITY_PUBLIC + vibration + ting_tong)
+ * and registers the 3 inline action buttons via Capacitor registerActionTypes.
  */
 export async function ensureUnityNotificationChannel(): Promise<boolean> {
   if (typeof window === "undefined") return false;
@@ -127,15 +231,43 @@ export async function ensureUnityNotificationChannel(): Promise<boolean> {
       const perm = await LocalNotifications.requestPermissions();
       if (perm.display !== "granted") return false;
 
-      await LocalNotifications.createChannel({
-        id: UNITY_CHIME_CHANNEL_ID,
-        name: "Unity Task Chime",
-        description: "Pleasant ting-tong reminders for tasks and sleep lock",
-        importance: 4,
-        visibility: 1,
-        sound: "ting_tong",
-        vibration: true,
-      });
+      if (!channelsInitialized) {
+        channelsInitialized = true;
+
+        await LocalNotifications.createChannel({
+          id: UNITY_CHIME_CHANNEL_ID,
+          name: "Unity Task Chime",
+          description: "Clean ting-tong heads-up reminders for everyday tasks.",
+          importance: 4,
+          visibility: 1,
+          sound: "ting_tong",
+          vibration: true,
+        });
+
+        await LocalNotifications.createChannel({
+          id: UNITY_IMPORTANT_CHANNEL_ID,
+          name: "Unity Important Check-Ins",
+          description:
+            "Persistent heads-up check-ins for College, exams, and 8h Sleep Lock.",
+          importance: 4,
+          visibility: 1,
+          sound: "ting_tong",
+          vibration: true,
+        });
+
+        await LocalNotifications.registerActionTypes({
+          types: [
+            {
+              id: UNITY_IMPORTANT_ACTION_TYPE_ID,
+              actions: [
+                { id: "going", title: "Going / Starting" },
+                { id: "delay", title: "Delay 15m" },
+                { id: "skip", title: "Skip", destructive: true },
+              ],
+            },
+          ],
+        });
+      }
       return true;
     } catch {
       return false;
@@ -157,7 +289,8 @@ export async function ensureUnityNotificationChannel(): Promise<boolean> {
 }
 
 /**
- * Fires an immediate task notification with the "ting-tong" chime.
+ * Fires a heads-up task notification immediately. Important tasks use an
+ * ongoing notification on `unity-important` with 3 inline action buttons.
  */
 export async function fireTaskNotification(
   title: string,
@@ -166,6 +299,21 @@ export async function fireTaskNotification(
 ): Promise<void> {
   playTingTongChime();
 
+  const bridge = getUnityNativeBridge();
+  if (isImportant && bridge?.postImportantCheckIn) {
+    try {
+      bridge.postImportantCheckIn(
+        6201,
+        title,
+        body,
+        /\bcollege\b/i.test(title),
+      );
+      return;
+    } catch {
+      // Fallback to Capacitor LocalNotifications below.
+    }
+  }
+
   if (Capacitor.isNativePlatform()) {
     try {
       const ready = await ensureUnityNotificationChannel();
@@ -173,13 +321,21 @@ export async function fireTaskNotification(
       await LocalNotifications.schedule({
         notifications: [
           {
-            id: Math.floor(Date.now() % 2147483000),
+            id: isImportant ? 6201 : Math.floor(Date.now() % 2147483000),
             title,
             body,
-            channelId: UNITY_CHIME_CHANNEL_ID,
+            channelId: isImportant
+              ? UNITY_IMPORTANT_CHANNEL_ID
+              : UNITY_CHIME_CHANNEL_ID,
             sound: "ting_tong",
-            extra: { isImportant },
-            schedule: { at: new Date(Date.now() + 250) },
+            ongoing: isImportant,
+            actionTypeId: isImportant ? UNITY_IMPORTANT_ACTION_TYPE_ID : undefined,
+            extra: {
+              title,
+              isImportant,
+              isCollege: /\bcollege\b/i.test(title),
+            },
+            schedule: { at: new Date(Date.now() + 250), allowWhileIdle: true },
           },
         ],
       });
@@ -189,7 +345,11 @@ export async function fireTaskNotification(
     return;
   }
 
-  if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "granted") {
+  if (
+    typeof window !== "undefined" &&
+    "Notification" in window &&
+    Notification.permission === "granted"
+  ) {
     try {
       new Notification(title, {
         body,
@@ -212,8 +372,8 @@ function nextOccurrenceFromHHmm(hhmm: string, now: Date): Date | null {
 }
 
 /**
- * Schedules native Android local notifications for today's routine blocks,
- * sleep lock (21:30 / 05:30), and timed upcoming events.
+ * Schedules native Android heads-up notifications for today's routine blocks
+ * and timed upcoming events (using unity-important + inline actions for important ones).
  */
 export async function scheduleNativeDayNotifications(input: {
   blocks: RoutineBlock[];
@@ -223,7 +383,6 @@ export async function scheduleNativeDayNotifications(input: {
   bedtime: string;
   wakeTime: string;
 }): Promise<void> {
-  // Always keep native AlarmManager daily Sleep Lock alarms synced when in APK.
   syncNativeSleepAlarms(input.bedtime, input.wakeTime);
 
   if (!Capacitor.isNativePlatform()) return;
@@ -243,27 +402,31 @@ export async function scheduleNativeDayNotifications(input: {
     const scheduled = [];
     let nextId = 7001;
 
-    // Schedule today's routine block chimes (skip Sleep — handled by AlarmManager receiver)
     for (const block of input.blocks) {
       if (block.offToday || block.id === "sleep") continue;
       const at = nextOccurrenceFromHHmm(block.startTime, now);
       if (!at) continue;
+      const important = Boolean(block.isImportant);
       scheduled.push({
         id: nextId++,
-        title: block.isImportant
-          ? `Unity Check-In: ${block.title}`
-          : block.title,
-        body: block.isImportant
+        title: important ? `Unity Check-In: ${block.title}` : block.title,
+        body: important
           ? `${block.title} ka time ho gaya — ja rahe ho kya?`
           : `Time for ${block.title}.`,
-        channelId: UNITY_CHIME_CHANNEL_ID,
+        channelId: important ? UNITY_IMPORTANT_CHANNEL_ID : UNITY_CHIME_CHANNEL_ID,
         sound: "ting_tong",
+        ongoing: important,
+        actionTypeId: important ? UNITY_IMPORTANT_ACTION_TYPE_ID : undefined,
         schedule: { at, allowWhileIdle: true },
-        extra: { blockId: block.id, isImportant: Boolean(block.isImportant) },
+        extra: {
+          blockId: block.id,
+          title: block.title,
+          isImportant: important,
+          isCollege: block.id === "college",
+        },
       });
     }
 
-    // Schedule today's timed upcoming events
     for (const ev of input.events) {
       if (ev.date !== input.todayKey || !ev.time || ev.time === "all-day") continue;
       const at = nextOccurrenceFromHHmm(ev.time, now);
@@ -275,10 +438,17 @@ export async function scheduleNativeDayNotifications(input: {
         body: important
           ? `${ev.title} ka time ho gaya — ready ho?`
           : `Reminder: ${ev.title}`,
-        channelId: UNITY_CHIME_CHANNEL_ID,
+        channelId: important ? UNITY_IMPORTANT_CHANNEL_ID : UNITY_CHIME_CHANNEL_ID,
         sound: "ting_tong",
+        ongoing: important,
+        actionTypeId: important ? UNITY_IMPORTANT_ACTION_TYPE_ID : undefined,
         schedule: { at, allowWhileIdle: true },
-        extra: { eventId: ev.id, isImportant: important },
+        extra: {
+          eventId: ev.id,
+          title: ev.title,
+          isImportant: important,
+          isCollege: /\bcollege\b/i.test(ev.title),
+        },
       });
     }
 

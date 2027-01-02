@@ -46,6 +46,11 @@
             android:name=".UnitySleepAlarmReceiver"
             android:exported="false" />
 
+        <!-- #3 Inline notification action handler (Going / Delay 15m / Skip) -->
+        <receiver
+            android:name=".UnityCheckInActionReceiver"
+            android:exported="false" />
+
         <receiver
             android:name=".UnityBootReceiver"
             android:exported="true">

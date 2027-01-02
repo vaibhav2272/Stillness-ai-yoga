@@ -3,8 +3,10 @@ package com.vaibhav.stillnessunity;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.AppOpsManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.net.ConnectivityManager;
@@ -29,22 +31,88 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class MainActivity extends BridgeActivity {
+    public static final String ACTION_CHECKIN_RESPONDED =
+        "com.vaibhav.stillnessunity.ACTION_CHECKIN_RESPONDED";
+
     private static final int REQ_RUNTIME_PERMS = 6101;
     private static final String ALLOWED_ORIGIN_HOST = "stillness-ai-yoga.vercel.app";
     private static final String SHIELD_PREFS = "unity_focus_shield";
+
+    private volatile boolean pendingAutoStartVoice = false;
+    private BroadcastReceiver checkInReceiver;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
 
-        // #3 Create custom "ting-tong" notification channel & exact 05:30 / 21:30 Sleep Lock alarms
-        UnitySleepAlarmReceiver.ensureChimeChannel(this);
+        // #3 Create both high-importance heads-up channels ("unity-chime" & "unity-important")
+        // and schedule daily 05:30 / 21:30 Sleep Lock alarms.
+        UnitySleepAlarmReceiver.ensureNotificationChannels(this);
         UnitySleepAlarmReceiver.scheduleDailyAlarms(this, "21:30", "05:30");
 
+        captureAutoStartIntent(getIntent());
         requestNeededPermissions();
         configureWebViewBridge();
+        registerCheckInReceiver();
         startWakeWordServiceIfPermitted();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (captureAutoStartIntent(intent)) {
+            dispatchJsEvent("unity:auto-start-voice");
+        }
+    }
+
+    private boolean captureAutoStartIntent(Intent intent) {
+        if (intent != null && intent.getBooleanExtra(UnityWakeWordService.EXTRA_AUTO_START_VOICE, false)) {
+            intent.removeExtra(UnityWakeWordService.EXTRA_AUTO_START_VOICE);
+            pendingAutoStartVoice = true;
+            return true;
+        }
+        return false;
+    }
+
+    private void dispatchJsEvent(String eventName) {
+        if (getBridge() == null || getBridge().getWebView() == null) return;
+        final WebView webView = getBridge().getWebView();
+        runOnUiThread(() ->
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('" + eventName + "'));",
+                null
+            )
+        );
+    }
+
+    private void registerCheckInReceiver() {
+        checkInReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                dispatchJsEvent("unity:checkin-action");
+            }
+        };
+        IntentFilter filter = new IntentFilter(ACTION_CHECKIN_RESPONDED);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(checkInReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(checkInReceiver, filter);
+        }
+    }
+
+    @Override
+    public void onDestroy() {
+        if (checkInReceiver != null) {
+            try {
+                unregisterReceiver(checkInReceiver);
+            } catch (Exception ignored) {
+                // Already unregistered
+            }
+            checkInReceiver = null;
+        }
+        super.onDestroy();
     }
 
     private void requestNeededPermissions() {
@@ -117,7 +185,6 @@ public class MainActivity extends BridgeActivity {
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onPermissionRequest(final PermissionRequest request) {
-                // #2 Auto-grant mic/camera to stillness-ai-yoga.vercel.app so Gemini Live HD never cuts out.
                 runOnUiThread(() -> {
                     if (!isTrustedWebOrigin(request.getOrigin())) {
                         if (baseClient != null) {
@@ -185,6 +252,48 @@ public class MainActivity extends BridgeActivity {
     }
 
     public class UnityNativeBridge {
+        /**
+         * Returns true once after the "Unity" wake word launches the app so the
+         * WebView automatically begins a Gemini Live HD voice session.
+         */
+        @JavascriptInterface
+        public boolean consumeAutoStartVoice() {
+            if (pendingAutoStartVoice) {
+                pendingAutoStartVoice = false;
+                return true;
+            }
+            return false;
+        }
+
+        /**
+         * Returns pending inline notification button action JSON (Going / Delay 15m / Skip)
+         * and clears it atomically so JS logs it into dailyHistory.
+         */
+        @JavascriptInterface
+        public String consumePendingCheckInAction() {
+            SharedPreferences prefs = getSharedPreferences(UnityCheckInActionReceiver.PREFS, Context.MODE_PRIVATE);
+            String json = prefs.getString(UnityCheckInActionReceiver.KEY_PENDING_JSON, "");
+            if (json != null && !json.isEmpty()) {
+                prefs.edit().remove(UnityCheckInActionReceiver.KEY_PENDING_JSON).apply();
+                return json;
+            }
+            return "";
+        }
+
+        /**
+         * Posts an ongoing heads-up check-in notification with 3 inline action buttons.
+         */
+        @JavascriptInterface
+        public void postImportantCheckIn(int notificationId, String title, String body, boolean isCollege) {
+            UnityCheckInActionReceiver.postImportantCheckIn(
+                MainActivity.this,
+                notificationId,
+                title,
+                body,
+                isCollege
+            );
+        }
+
         @JavascriptInterface
         public void pauseWakeWordService() {
             try {
@@ -192,7 +301,7 @@ public class MainActivity extends BridgeActivity {
                 intent.setAction(UnityWakeWordService.ACTION_PAUSE);
                 startService(intent);
             } catch (IllegalStateException | SecurityException ignored) {
-                // Safe no-op if service is not currently running.
+                // Safe no-op
             }
         }
 
@@ -219,7 +328,6 @@ public class MainActivity extends BridgeActivity {
                     );
                     startActivity(intent);
                 } catch (Exception ignored) {
-                    // Fallback to generic battery optimization settings page.
                     try {
                         startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
                     } catch (Exception ignored2) {
