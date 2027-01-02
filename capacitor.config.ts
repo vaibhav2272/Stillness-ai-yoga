@@ -7,6 +7,7 @@ const config: CapacitorConfig = {
   server: {
     url: 'https://stillness-ai-yoga.vercel.app',
     cleartext: false,
+    errorPath: 'offline.html',
   },
 };
 

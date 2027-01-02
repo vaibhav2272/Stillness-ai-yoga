@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
+import android.media.MediaPlayer;
 import android.os.Build;
 import android.os.IBinder;
 import androidx.core.app.NotificationCompat;
@@ -20,10 +21,12 @@ public class UnityWakeWordService extends Service {
     public static final String ACTION_START = "com.vaibhav.stillnessunity.ACTION_START_WAKE";
     public static final String ACTION_PAUSE = "com.vaibhav.stillnessunity.ACTION_PAUSE_WAKE";
     public static final String ACTION_STOP = "com.vaibhav.stillnessunity.ACTION_STOP_WAKE";
+    public static final String ACTION_WAKE_TRIGGERED = "com.vaibhav.stillnessunity.ACTION_WAKE_TRIGGERED";
 
     private static final String CHANNEL_ID = "unity-wake-service";
     private static final int NOTIFICATION_ID = 4101;
     private volatile boolean isPausedForLive = false;
+    private long lastWakeLaunchMs = 0L;
 
     @Override
     public void onCreate() {
@@ -39,6 +42,11 @@ public class UnityWakeWordService extends Service {
             stopForeground(STOP_FOREGROUND_REMOVE);
             stopSelf();
             return START_NOT_STICKY;
+        }
+
+        if (ACTION_WAKE_TRIGGERED.equals(action)) {
+            handleWakeTriggered();
+            return START_STICKY;
         }
 
         if (ACTION_PAUSE.equals(action)) {
@@ -66,6 +74,42 @@ public class UnityWakeWordService extends Service {
 
     public boolean isPausedForLive() {
         return isPausedForLive;
+    }
+
+    /**
+     * Plays the bundled native ting_tong chime and brings MainActivity forward
+     * (opening offline.html automatically if there is no internet). Debounced
+     * so repeated triggers never loop or crash.
+     */
+    private void handleWakeTriggered() {
+        long now = System.currentTimeMillis();
+        if (now - lastWakeLaunchMs < 2500L) {
+            return;
+        }
+        lastWakeLaunchMs = now;
+
+        try {
+            MediaPlayer mp = MediaPlayer.create(this, R.raw.ting_tong);
+            if (mp != null) {
+                mp.setOnCompletionListener(MediaPlayer::release);
+                mp.setOnErrorListener((player, what, extra) -> {
+                    player.release();
+                    return true;
+                });
+                mp.start();
+            }
+        } catch (Exception ignored) {
+            // Chime failure must never block waking the app.
+        }
+
+        try {
+            Intent openIntent = new Intent(this, MainActivity.class);
+            openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            openIntent.putExtra("wake_triggered", true);
+            startActivity(openIntent);
+        } catch (Exception ignored) {
+            // Safe no-op if platform blocks background activity start.
+        }
     }
 
     private void ensureChannel() {

@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0c1220" />
+    <title>Unity — Offline</title>
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: radial-gradient(circle at 50% 42%, #132138 0%, #0c1220 65%, #070b14 100%);
+        color: #f1f5f9;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        text-align: center;
+        padding: 28px 20px;
+      }
+      .shell {
+        width: 100%;
+        max-width: 360px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 20px;
+      }
+      .orb-wrap {
+        position: relative;
+        width: 152px;
+        height: 152px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .halo {
+        position: absolute;
+        inset: 0;
+        border-radius: 999px;
+        border: 1px solid rgba(94, 234, 212, 0.22);
+        background: rgba(20, 184, 166, 0.06);
+        animation: breathe 4.6s ease-in-out infinite;
+      }
+      .orb {
+        width: 112px;
+        height: 112px;
+        border-radius: 999px;
+        border: 1px solid rgba(153, 246, 228, 0.35);
+        background: radial-gradient(circle at 35% 30%, rgba(45, 212, 191, 0.35), rgba(99, 102, 241, 0.25) 55%, rgba(15, 23, 42, 0.92));
+        box-shadow: 0 0 42px rgba(45, 212, 191, 0.16);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .orb-label {
+        font-size: 11px;
+        letter-spacing: 0.12em;
+        text-transform: uppercase;
+        color: #ccfbf1;
+        font-weight: 600;
+      }
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 7px 14px;
+        border-radius: 999px;
+        border: 1px solid rgba(251, 191, 36, 0.32);
+        background: rgba(245, 158, 11, 0.1);
+        color: #fef3c7;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.35;
+      }
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 999px;
+        background: #fcd34d;
+        flex-shrink: 0;
+      }
+      h1 {
+        margin: 0;
+        font-size: 20px;
+        font-weight: 600;
+        letter-spacing: -0.02em;
+      }
+      p {
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.55;
+        color: #94a3b8;
+      }
+      .services {
+        width: 100%;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+      }
+      .chip {
+        padding: 6px 11px;
+        border-radius: 999px;
+        border: 1px solid rgba(148, 163, 184, 0.2);
+        background: rgba(15, 23, 42, 0.72);
+        color: #cbd5e1;
+        font-size: 11px;
+      }
+      button {
+        margin-top: 4px;
+        padding: 10px 22px;
+        border-radius: 999px;
+        border: 1px solid rgba(94, 234, 212, 0.42);
+        background: rgba(20, 184, 166, 0.18);
+        color: #f0fdfa;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:active { transform: scale(0.97); }
+      .hint {
+        font-size: 11px;
+        color: #64748b;
+      }
+      @keyframes breathe {
+        0%, 100% { transform: scale(0.96); opacity: 0.72; }
+        50% { transform: scale(1.06); opacity: 1; }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <div class="orb-wrap" aria-hidden="true">
+        <div class="halo"></div>
+        <div class="orb">
+          <span class="orb-label">Unity</span>
+        </div>
+      </div>
+
+      <div class="status-pill" id="statusPill">
+        <span class="dot" id="statusDot"></span>
+        <span id="statusText">Offline — Alarms, wake word &amp; notifications are active</span>
+      </div>
+
+      <h1>Core services stay protected</h1>
+      <p>
+        Gemini Live voice needs internet, and Unity will reconnect automatically the moment you&apos;re back online.
+      </p>
+
+      <div class="services">
+        <span class="chip">05:30 &amp; 21:30 Sleep Lock Alarms</span>
+        <span class="chip">Task &ldquo;ting-tong&rdquo; Chimes</span>
+        <span class="chip">Wake-Word Service</span>
+      </div>
+
+      <button type="button" id="retryBtn">Retry connection</button>
+      <span class="hint" id="retryHint">Checking automatically when online…</span>
+    </main>
+
+    <script>
+      (function () {
+        var LIVE_URL = "https://stillness-ai-yoga.vercel.app";
+        var statusText = document.getElementById("statusText");
+        var statusDot = document.getElementById("statusDot");
+        var retryHint = document.getElementById("retryHint");
+        var retryBtn = document.getElementById("retryBtn");
+        var redirecting = false;
+
+        function goOnline() {
+          if (redirecting) return;
+          redirecting = true;
+          if (statusText) statusText.textContent = "Back online — opening Unity…";
+          if (statusDot) statusDot.style.background = "#34d399";
+          window.location.replace(LIVE_URL);
+        }
+
+        function probeConnection() {
+          if (redirecting) return;
+          if (typeof navigator !== "undefined" && navigator.onLine === false) {
+            return;
+          }
+          fetch(LIVE_URL + "/manifest.webmanifest", {
+            method: "HEAD",
+            mode: "no-cors",
+            cache: "no-store"
+          })
+            .then(function () {
+              goOnline();
+            })
+            .catch(function () {
+              if (retryHint) retryHint.textContent = "Still offline — core alarms stay active.";
+            });
+        }
+
+        window.addEventListener("online", goOnline);
+        if (retryBtn) {
+          retryBtn.addEventListener("click", function () {
+            if (retryHint) retryHint.textContent = "Checking connection…";
+            probeConnection();
+          });
+        }
+
+        // Gentle background check in case WebView missed the browser online event.
+        window.setInterval(probeConnection, 12000);
+      })();
+    </script>
+  </body>
+</html>

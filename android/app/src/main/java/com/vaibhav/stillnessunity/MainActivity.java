@@ -1,8 +1,12 @@
 package com.vaibhav.stillnessunity;
 
 import android.Manifest;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -157,6 +161,28 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void scheduleSleepAlarms(String bedtime, String wakeTime) {
             UnitySleepAlarmReceiver.scheduleDailyAlarms(MainActivity.this, bedtime, wakeTime);
+        }
+
+        @JavascriptInterface
+        public boolean isNetworkConnected() {
+            ConnectivityManager cm =
+                (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm == null) return false;
+            Network active = cm.getActiveNetwork();
+            if (active == null) return false;
+            NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+            return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+        }
+
+        @JavascriptInterface
+        public void triggerWakeChimeAndOpen() {
+            try {
+                Intent intent = new Intent(MainActivity.this, UnityWakeWordService.class);
+                intent.setAction(UnityWakeWordService.ACTION_WAKE_TRIGGERED);
+                startService(intent);
+            } catch (IllegalStateException | SecurityException ignored) {
+                // Safe no-op
+            }
         }
     }
 }
