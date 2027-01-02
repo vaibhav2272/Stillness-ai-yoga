@@ -39,6 +39,35 @@ jobs:
       - name: Sync Capacitor Android project
         run: npx cap sync android
 
+      - name: Cache Vosk Indian-English wake-word model
+        uses: actions/cache@v4
+        with:
+          path: .cache/vosk
+          key: vosk-small-en-in-0.4-v1
+
+      - name: Bundle Vosk model into android/app/src/main/assets/model-unity
+        run: |
+          mkdir -p .cache/vosk android/app/src/main/assets/model-unity
+          MODEL_ZIP=".cache/vosk/vosk-model-small-en-in-0.4.zip"
+          MODEL_ID="vosk-model-small-en-in-0.4"
+          if [ ! -f "$MODEL_ZIP" ]; then
+            if ! curl -fsSL -o "$MODEL_ZIP" "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"; then
+              echo "en-in model unavailable, falling back to en-us small model"
+              MODEL_ID="vosk-model-small-en-us-0.15"
+              curl -fsSL -o "$MODEL_ZIP" "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+            fi
+          fi
+          rm -rf /tmp/vosk-unpack android/app/src/main/assets/model-unity
+          mkdir -p /tmp/vosk-unpack android/app/src/main/assets/model-unity
+          unzip -q "$MODEL_ZIP" -d /tmp/vosk-unpack
+          SRC_DIR="$(find /tmp/vosk-unpack -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          cp -r "$SRC_DIR"/* android/app/src/main/assets/model-unity/
+          echo "$MODEL_ID" > android/app/src/main/assets/model-unity/uuid
+          test -d android/app/src/main/assets/model-unity/am
+          test -d android/app/src/main/assets/model-unity/conf
+          echo "Bundled Vosk model ($MODEL_ID) successfully:"
+          du -sh android/app/src/main/assets/model-unity
+
       - name: Ensure Android SDK 37 platform & licenses
         run: |
           SDK_MANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"

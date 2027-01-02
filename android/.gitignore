@@ -92,8 +92,9 @@ lint/tmp/
 # Cordova plugins for Capacitor
 capacitor-cordova-android-plugins
 
-# Copied web assets
+# Copied web assets & CI-bundled offline Vosk wake-word model
 app/src/main/assets/public
+app/src/main/assets/model-unity
 
 # Generated Config files
 app/src/main/assets/capacitor.config.json

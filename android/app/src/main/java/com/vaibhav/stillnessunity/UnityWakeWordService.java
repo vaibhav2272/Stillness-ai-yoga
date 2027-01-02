@@ -9,17 +9,22 @@ import android.app.Service;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.content.res.AssetManager;
 import android.media.MediaPlayer;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.util.Log;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import java.io.BufferedInputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.Locale;
@@ -34,10 +39,15 @@ import org.vosk.android.SpeechService;
 
 /**
  * Real continuous offline wake-word Foreground Service powered by Vosk Android
- * (no API key required). Listens strictly for the keyword "unity" using a tiny
- * grammar (["unity", "[unk]"]). Automatically downloads & caches the small
- * English Vosk model into filesDir once when online, then runs 100% offline.
- * Cleanly pauses/releases the microphone during Gemini Live HD handoff.
+ * (no API key required). Listens strictly for "unity" using grammar ["unity", "[unk]"].
+ *
+ * Model resolution order:
+ *   1. Already unpacked filesDir/model-unity (instant offline start)
+ *   2. Bundled APK assets/model-unity (copied once — 100% offline from first launch!)
+ *   3. One-time fallback download of vosk-model-small-en-in-0.4.zip (only if built without CI step)
+ *
+ * Cleanly stops & releases the microphone on ACTION_PAUSE during Gemini Live HD handoff
+ * and restarts on ACTION_START when the live voice session ends.
  */
 public class UnityWakeWordService extends Service implements RecognitionListener {
     private static final String TAG = "UnityWakeWordService";
@@ -51,11 +61,12 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     private static final int NOTIFICATION_ID = 4101;
     private static final float SAMPLE_RATE = 16000.0f;
     private static final String WAKE_GRAMMAR = "[\"unity\", \"[unk]\"]";
-    private static final String MODEL_DIR_NAME = "vosk-model-en";
-    private static final String MODEL_ZIP_URL =
-        "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip";
+    private static final String ASSET_MODEL_DIR = "model-unity";
+    private static final String FALLBACK_MODEL_ZIP_URL =
+        "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile boolean isPausedForLive = false;
     private volatile boolean isInitializing = false;
     private volatile boolean isDestroyed = false;
@@ -63,6 +74,12 @@ public class UnityWakeWordService extends Service implements RecognitionListener
 
     private Model model;
     private SpeechService speechService;
+
+    private final Runnable retryListenTask = () -> {
+        if (!isPausedForLive && !isDestroyed && model != null && speechService == null) {
+            startSpeechService();
+        }
+    };
 
     @Override
     public void onCreate() {
@@ -76,6 +93,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         String action = intent != null ? intent.getAction() : ACTION_START;
 
         if (ACTION_STOP.equals(action)) {
+            mainHandler.removeCallbacks(retryListenTask);
             stopListeningEngine();
             releaseModel();
             stopForeground(STOP_FOREGROUND_REMOVE);
@@ -91,6 +109,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         if (ACTION_PAUSE.equals(action)) {
             // Cleanly stop Vosk & release the mic so Gemini Live HD owns audio exclusively.
             isPausedForLive = true;
+            mainHandler.removeCallbacks(retryListenTask);
             stopListeningEngine();
             updateNotification("Unity Live is active");
             return START_STICKY;
@@ -132,9 +151,20 @@ public class UnityWakeWordService extends Service implements RecognitionListener
 
         executor.execute(() -> {
             try {
-                File modelDir = new File(getFilesDir(), MODEL_DIR_NAME);
+                File modelDir = new File(getFilesDir(), ASSET_MODEL_DIR);
+
+                // 1) Try copying pre-bundled APK assets/model-unity on first launch (100% offline!).
                 if (!isValidModelDir(modelDir)) {
-                    updateNotification("Preparing offline \"Unity\" voice model…");
+                    if (hasBundledAssetModel()) {
+                        updateNotification("Unpacking offline \"Unity\" wake-word model…");
+                        deleteRecursive(modelDir);
+                        copyAssetFolder(getAssets(), ASSET_MODEL_DIR, modelDir);
+                    }
+                }
+
+                // 2) Fallback: download once only if APK was built locally without bundled assets.
+                if (!isValidModelDir(modelDir)) {
+                    updateNotification("Downloading offline \"Unity\" wake-word model…");
                     downloadAndExtractModel(modelDir);
                 }
 
@@ -144,7 +174,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
                 }
 
                 if (!isValidModelDir(modelDir)) {
-                    updateNotification("Unity wake word waiting for internet (one-time setup)");
+                    updateNotification("Unity wake word waiting for model");
                     isInitializing = false;
                     return;
                 }
@@ -157,7 +187,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
             } catch (Exception ex) {
                 Log.w(TAG, "Vosk model setup failed: " + ex.getMessage());
                 isInitializing = false;
-                updateNotification("Unity wake word active (model retry pending)");
+                updateNotification("Unity wake word active (retry pending)");
             }
         });
     }
@@ -169,14 +199,48 @@ public class UnityWakeWordService extends Service implements RecognitionListener
             && new File(dir, "conf").exists();
     }
 
+    private boolean hasBundledAssetModel() {
+        try {
+            String[] entries = getAssets().list(ASSET_MODEL_DIR);
+            return entries != null && entries.length > 0;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private void copyAssetFolder(AssetManager assets, String assetPath, File outDir) throws IOException {
+        String[] children = assets.list(assetPath);
+        if (children == null || children.length == 0) {
+            File parent = outDir.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            try (InputStream in = assets.open(assetPath);
+                 OutputStream out = new FileOutputStream(outDir)) {
+                byte[] buf = new byte[16384];
+                int len;
+                while ((len = in.read(buf)) != -1) {
+                    if (isDestroyed) return;
+                    out.write(buf, 0, len);
+                }
+            }
+            return;
+        }
+
+        if (!outDir.exists() && !outDir.mkdirs()) {
+            throw new IOException("Cannot create dir: " + outDir.getAbsolutePath());
+        }
+        for (String child : children) {
+            copyAssetFolder(assets, assetPath + "/" + child, new File(outDir, child));
+        }
+    }
+
     private void downloadAndExtractModel(File targetDir) throws IOException {
-        File tempZip = new File(getCacheDir(), "vosk-small-en.zip");
+        File tempZip = new File(getCacheDir(), "vosk-small-en-in.zip");
         File tempExtract = new File(getCacheDir(), "vosk-extract");
         deleteRecursive(tempExtract);
 
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(MODEL_ZIP_URL);
+            URL url = new URL(FALLBACK_MODEL_ZIP_URL);
             conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
@@ -199,9 +263,8 @@ public class UnityWakeWordService extends Service implements RecognitionListener
             if (conn != null) conn.disconnect();
         }
 
-        // Unzip safely into cache directory (protecting against zip-slip path traversal).
         String extractCanonical = tempExtract.getCanonicalPath() + File.separator;
-        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new java.io.FileInputStream(tempZip)))) {
+        try (ZipInputStream zis = new ZipInputStream(new BufferedInputStream(new FileInputStream(tempZip)))) {
             ZipEntry entry;
             byte[] buffer = new byte[16384];
             while ((entry = zis.getNextEntry()) != null) {
@@ -225,7 +288,6 @@ public class UnityWakeWordService extends Service implements RecognitionListener
             }
         }
 
-        // Find the extracted top-level model folder and move atomically to filesDir/vosk-model-en.
         File[] children = tempExtract.listFiles();
         File extractedRoot = tempExtract;
         if (children != null && children.length == 1 && children[0].isDirectory()) {
@@ -252,6 +314,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
 
     private synchronized void startSpeechService() {
         if (model == null || isPausedForLive || isDestroyed) return;
+        mainHandler.removeCallbacks(retryListenTask);
         stopListeningEngine();
         try {
             Recognizer recognizer = new Recognizer(model, SAMPLE_RATE, WAKE_GRAMMAR);
@@ -261,6 +324,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
         } catch (Exception ex) {
             Log.w(TAG, "Failed to start Vosk SpeechService: " + ex.getMessage());
             speechService = null;
+            mainHandler.postDelayed(retryListenTask, 2500L);
         }
     }
 
@@ -313,6 +377,12 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     @Override
     public void onError(Exception exception) {
         Log.w(TAG, "Vosk recognition error: " + (exception != null ? exception.getMessage() : "unknown"));
+        // Recover automatically after brief mic interruption unless paused for Gemini Live.
+        if (!isPausedForLive && !isDestroyed) {
+            stopListeningEngine();
+            mainHandler.removeCallbacks(retryListenTask);
+            mainHandler.postDelayed(retryListenTask, 2000L);
+        }
     }
 
     @Override
@@ -398,6 +468,7 @@ public class UnityWakeWordService extends Service implements RecognitionListener
     @Override
     public void onDestroy() {
         isDestroyed = true;
+        mainHandler.removeCallbacks(retryListenTask);
         stopListeningEngine();
         releaseModel();
         executor.shutdownNow();
