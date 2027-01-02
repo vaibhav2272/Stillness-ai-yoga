@@ -43,7 +43,9 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.List;
+import java.util.TimeZone;
 import org.json.JSONObject;
 
 public class MainActivity extends BridgeActivity {
@@ -80,8 +82,9 @@ public class MainActivity extends BridgeActivity {
         EdgeToEdge.enable(this);
 
         // #3 Create both high-importance heads-up channels ("unity-chime" & "unity-important")
-        // and schedule daily 05:30 / 21:30 Sleep Lock alarms.
+        // and schedule daily 05:30 IST / 21:30 IST Sleep Lock alarms locked to Asia/Kolkata.
         UnitySleepAlarmReceiver.ensureNotificationChannels(this);
+        Calendar.getInstance(TimeZone.getTimeZone(UnitySleepAlarmReceiver.IST_TIMEZONE_ID));
         UnitySleepAlarmReceiver.scheduleDailyAlarms(this, "21:30", "05:30");
 
         captureAutoStartIntent(getIntent());
@@ -581,6 +584,7 @@ public class MainActivity extends BridgeActivity {
 
         @JavascriptInterface
         public void scheduleSleepAlarms(String bedtime, String wakeTime) {
+            Calendar.getInstance(TimeZone.getTimeZone(UnitySleepAlarmReceiver.IST_TIMEZONE_ID));
             UnitySleepAlarmReceiver.scheduleDailyAlarms(MainActivity.this, bedtime, wakeTime);
         }
 

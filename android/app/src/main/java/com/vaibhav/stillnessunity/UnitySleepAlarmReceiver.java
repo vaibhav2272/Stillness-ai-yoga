@@ -15,6 +15,7 @@ import android.net.Uri;
 import android.os.Build;
 import androidx.core.app.NotificationCompat;
 import java.util.Calendar;
+import java.util.TimeZone;
 
 /**
  * Creates both high-importance heads-up channels ("unity-chime" and
@@ -25,6 +26,7 @@ import java.util.Calendar;
 public class UnitySleepAlarmReceiver extends BroadcastReceiver {
     public static final String CHIME_CHANNEL_ID = "unity-chime";
     public static final String IMPORTANT_CHANNEL_ID = "unity-important";
+    public static final String IST_TIMEZONE_ID = "Asia/Kolkata";
     public static final String EXTRA_KIND = "alarm_kind";
     public static final String KIND_BEDTIME = "bedtime";
     public static final String KIND_WAKE = "wake";
@@ -142,7 +144,9 @@ public class UnitySleepAlarmReceiver extends BroadcastReceiver {
         int hour = Integer.parseInt(parts[0]);
         int minute = Integer.parseInt(parts[1]);
 
-        Calendar cal = Calendar.getInstance();
+        // Explicitly lock daily 05:30 wake & 21:30 Sleep Lock alarms to India / Nagpur (IST).
+        TimeZone ist = TimeZone.getTimeZone(IST_TIMEZONE_ID);
+        Calendar cal = Calendar.getInstance(ist);
         cal.set(Calendar.HOUR_OF_DAY, Math.max(0, Math.min(23, hour)));
         cal.set(Calendar.MINUTE, Math.max(0, Math.min(59, minute)));
         cal.set(Calendar.SECOND, 0);

@@ -9,6 +9,8 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.provider.Settings;
 import androidx.core.content.ContextCompat;
+import java.util.Calendar;
+import java.util.TimeZone;
 
 /**
  * Restores daily Sleep Lock alarms (21:30 & 05:30), optional Vosk wake-word
@@ -23,6 +25,8 @@ public class UnityBootReceiver extends BroadcastReceiver {
         SharedPreferences prefs = context.getSharedPreferences("unity_sleep_alarms", Context.MODE_PRIVATE);
         String bedtime = prefs.getString("bedtime", "21:30");
         String wakeTime = prefs.getString("wakeTime", "05:30");
+        // Explicitly anchor reboot alarm restoration to India / Nagpur (Asia/Kolkata, IST).
+        Calendar.getInstance(TimeZone.getTimeZone(UnitySleepAlarmReceiver.IST_TIMEZONE_ID));
         UnitySleepAlarmReceiver.scheduleDailyAlarms(context, bedtime, wakeTime);
 
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { GoogleGenAI, Modality, Type, type Tool } from "@google/genai";
+import { UNITY_TIMEZONE, formatIstDateKey } from "@/lib/unity/timezone";
 
 const LIVE_MODEL_CANDIDATES = [
   process.env.GEMINI_LIVE_MODEL?.trim(),
@@ -22,7 +23,7 @@ interface LiveTokenContext {
 }
 
 function buildUnityLiveSystemInstruction(ctx: LiveTokenContext): string {
-  const todayDate = ctx.todayDate || new Date().toISOString().slice(0, 10);
+  const todayDate = ctx.todayDate || formatIstDateKey();
   const blockLine = ctx.activeBlock || "Open / Rest window";
   const minsLeft =
     typeof ctx.minutesUntilSleep === "number"
@@ -49,6 +50,7 @@ STRICT NON-NEGOTIABLE RULE:
 - The College block (08:00–18:00) is NOT locked — you may freely skip, delete, or reschedule College whenever the user asks (e.g. "aaj college nahi hai", "skip college", "delete college", "college 10 baje se hai").
 
 CURRENT CONTEXT:
+- Timezone: India / Nagpur (${UNITY_TIMEZONE}, IST, UTC+5:30)
 - Today's date: ${todayDate}
 - Current active block: ${blockLine}
 - Time left before ${bedtime} sleep lock: ${minsLeft}

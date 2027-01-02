@@ -15,6 +15,7 @@ import {
   getDefaultState,
 } from "@/lib/unity/defaults";
 import { STRICT_SLEEP_MINUTES } from "@/lib/unity/schedule";
+import { formatIstDateKey, shiftIstDateKey } from "@/lib/unity/timezone";
 
 function getScopedStorageKey(uid?: string | null): string {
   return uid ? `${STORAGE_KEY}:user:${uid}` : STORAGE_KEY;
@@ -64,10 +65,8 @@ export function validateAndNormalizeState(input: unknown): StillnessState {
         .slice(-30)
     : [];
 
-  // Keep up to 730 daily history snapshots (2 full years), pruning older entries.
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - 730);
-  const cutoffKey = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, "0")}-${String(cutoff.getDate()).padStart(2, "0")}`;
+  // Keep up to 730 daily history snapshots (2 full years), anchored to Asia/Kolkata (IST).
+  const cutoffKey = shiftIstDateKey(formatIstDateKey(), -730);
   const rawHistory =
     obj.dailyHistory && typeof obj.dailyHistory === "object"
       ? (obj.dailyHistory as Record<string, DailyHistorySnapshot>)

@@ -2,6 +2,11 @@ import { Capacitor } from "@capacitor/core";
 import { LocalNotifications } from "@capacitor/local-notifications";
 import type { PlannedTask, RoutineBlock, UpcomingEvent } from "@/types/unity";
 import { parseTimeToMinutes } from "@/lib/unity/schedule";
+import {
+  buildIstDate,
+  formatIstDateKey,
+  getIstClockParts,
+} from "@/lib/unity/timezone";
 
 export const UNITY_CHIME_CHANNEL_ID = "unity-chime";
 export const UNITY_IMPORTANT_CHANNEL_ID = "unity-important";
@@ -408,10 +413,9 @@ export async function fireTaskNotification(
 }
 
 function nextOccurrenceFromHHmm(hhmm: string, now: Date): Date | null {
-  if (!/^\d{1,2}:\d{2}$/.test(hhmm.trim())) return null;
-  const mins = parseTimeToMinutes(hhmm);
-  const d = new Date(now);
-  d.setHours(Math.floor(mins / 60), mins % 60, 0, 0);
+  const istToday = formatIstDateKey(now);
+  const d = buildIstDate(istToday, hhmm);
+  if (!d) return null;
   if (d.getTime() <= now.getTime() + 5000) return null;
   return d;
 }
@@ -516,8 +520,7 @@ export function findDueImportantCheckIn(
   alreadyHandledKeys: Set<string>,
 ): { key: string; title: string; isCollege: boolean; question: string } | null {
   if (typeof window === "undefined") return null;
-  const now = new Date();
-  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const nowMin = getIstClockParts().minutesOfDay;
 
   for (const block of blocks) {
     if (block.offToday || !block.isImportant) continue;

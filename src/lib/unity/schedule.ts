@@ -6,6 +6,10 @@ import type {
   UserSettings,
 } from "@/types/unity";
 import { formatLocalDateKey } from "@/lib/unity/defaults";
+import {
+  formatIstDateFriendly,
+  shiftIstDateKey,
+} from "@/lib/unity/timezone";
 
 export const STRICT_SLEEP_MINUTES = 480; // 8 hours — non-negotiable lock
 
@@ -60,21 +64,11 @@ export function getActiveDayMode(
 }
 
 export function getDateKeyOffset(baseDateKey: string, offsetDays: number): string {
-  const [y, m, d] = baseDateKey.split("-").map(Number);
-  const date = new Date(y, (m ?? 1) - 1, d ?? 1);
-  date.setDate(date.getDate() + offsetDays);
-  return formatLocalDateKey(date);
+  return shiftIstDateKey(baseDateKey, offsetDays);
 }
 
 export function formatFriendlyDate(dateKey: string): string {
-  const [y, m, d] = dateKey.split("-").map(Number);
-  const date = new Date(y, (m ?? 1) - 1, d ?? 1);
-  return date.toLocaleDateString("en-IN", {
-    weekday: "long",
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
+  return formatIstDateFriendly(dateKey);
 }
 
 export const BLOCK_ORDER: BlockId[] = [

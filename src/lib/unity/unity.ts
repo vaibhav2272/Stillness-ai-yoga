@@ -13,6 +13,11 @@ import {
   formatMinutesToTime,
   parseTimeToMinutes,
 } from "@/lib/unity/schedule";
+import {
+  formatIstDateKey,
+  getIstClockParts,
+  shiftIstDateKey,
+} from "@/lib/unity/timezone";
 
 export const UNITY_NAME = "Unity";
 
@@ -65,7 +70,7 @@ export function isSpeechRecognitionSupported(): boolean {
 
 export function isMorningNow(): boolean {
   if (typeof window === "undefined") return true;
-  const hour = new Date().getHours();
+  const { hour } = getIstClockParts();
   return hour >= 4 && hour < 12;
 }
 
@@ -360,8 +365,7 @@ export function getRemainingLibraryMinutes(
   if (typeof window === "undefined") {
     return { minutesLeft: libraryWindowMinutes, inLibraryWindow: false };
   }
-  const now = new Date();
-  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const nowMin = getIstClockParts().minutesOfDay;
   const startMin = parseTimeToMinutes(libraryStart);
   const endMin = parseTimeToMinutes(libraryEnd);
 
@@ -685,8 +689,7 @@ export function getActiveBlockAndSleepCountdown(
     return { activeBlock: null, minutesUntilSleep: 0 };
   }
 
-  const now = new Date();
-  const nowMin = now.getHours() * 60 + now.getMinutes();
+  const nowMin = getIstClockParts().minutesOfDay;
   const bedMin = parseTimeToMinutes(bedtime);
 
   // Minutes until bedtime (wraps cleanly across midnight)
@@ -882,9 +885,7 @@ export function pruneDailyHistory(
   maxDays = MAX_DAILY_HISTORY_DAYS,
 ): Record<string, DailyHistorySnapshot> {
   if (!history) return {};
-  const cutoff = new Date();
-  cutoff.setDate(cutoff.getDate() - maxDays);
-  const cutoffKey = `${cutoff.getFullYear()}-${String(cutoff.getMonth() + 1).padStart(2, "0")}-${String(cutoff.getDate()).padStart(2, "0")}`;
+  const cutoffKey = shiftIstDateKey(formatIstDateKey(), -maxDays);
 
   const keys = Object.keys(history)
     .filter((k) => /^\d{4}-\d{2}-\d{2}$/.test(k) && k >= cutoffKey && history[k])
