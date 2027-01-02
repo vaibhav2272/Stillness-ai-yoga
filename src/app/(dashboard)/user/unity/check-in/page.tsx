@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import {
   BatteryLow,
   BatteryMedium,
@@ -30,6 +31,8 @@ const REFLECTION_CHIPS = [
 ];
 
 export default function NightCheckInPage() {
+  const pathname = usePathname();
+  const homeHref = pathname.startsWith("/user/unity") ? "/user/unity" : "/";
   const {
     state,
     hydrated,
@@ -335,7 +338,7 @@ export default function NightCheckInPage() {
                   Library window. You can step away from screens now.
                 </p>
                 <Link
-                  href="/user/unity"
+                  href={homeHref}
                   className="inline-block pt-1 text-xs font-medium text-emerald-200 underline underline-offset-4 hover:text-white"
                 >
                   View Today timeline

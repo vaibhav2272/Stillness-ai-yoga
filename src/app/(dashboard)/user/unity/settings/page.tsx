@@ -21,6 +21,7 @@ import {
 import type { BalanceFocus } from "@/types/unity";
 import { useStillness } from "@/context/unity-context";
 import { formatDuration, formatMinutesToTime, parseTimeToMinutes } from "@/lib/unity/schedule";
+import { lockUnityAccess } from "@/components/unity/unity-access-gate";
 
 export default function SettingsPage() {
   const {
@@ -123,13 +124,23 @@ export default function SettingsPage() {
               Quick Pop-Up and greets you with a gentle voice briefing.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => openUnity("briefing", "morning")}
-            className="rounded-xl border border-teal-300/35 bg-teal-500/20 px-3 py-1.5 text-xs font-semibold text-teal-50 hover:bg-teal-500/30 transition"
-          >
-            Preview Unity Pop-Up
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => lockUnityAccess()}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/80 px-3 py-1.5 text-xs font-medium text-slate-300 hover:border-amber-300/40 hover:text-amber-100 transition"
+            >
+              <Lock className="h-3.5 w-3.5" />
+              <span>Lock Unity</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openUnity("briefing", "morning")}
+              className="rounded-xl border border-teal-300/35 bg-teal-500/20 px-3 py-1.5 text-xs font-semibold text-teal-50 hover:bg-teal-500/30 transition"
+            >
+              Preview Unity Pop-Up
+            </button>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -168,7 +179,7 @@ export default function SettingsPage() {
             </button>
           </div>
 
-          {/* Mute / Text-Only toggle */}
+          {/* Voice Replies toggle */}
           <div className="flex items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/50 p-3.5">
             <div className="space-y-0.5">
               <div className="text-xs font-semibold text-slate-100 flex items-center gap-1.5">
@@ -182,7 +193,7 @@ export default function SettingsPage() {
               <div className="text-[11px] text-slate-400">
                 {state.settings.unityVoiceMuted
                   ? "Muted — text-only mode active"
-                  : "Calm spoken greeting via speechSynthesis"}
+                  : "Indian English / Hinglish speechSynthesis"}
               </div>
             </div>
             <button
@@ -196,6 +207,43 @@ export default function SettingsPage() {
             >
               {state.settings.unityVoiceMuted ? "Text Only" : "Voice On"}
             </button>
+          </div>
+
+          {/* Speech language preference */}
+          <div className="sm:col-span-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/50 p-3.5">
+            <div className="space-y-0.5">
+              <div className="text-xs font-semibold text-slate-100">
+                Voice &amp; Hinglish Language
+              </div>
+              <div className="text-[11px] text-slate-400">
+                Choose <code className="font-mono text-slate-300">en-IN</code> for natural Indian English/Hinglish or{" "}
+                <code className="font-mono text-slate-300">hi-IN</code> for Hindi-weighted recognition.
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {(
+                [
+                  { value: "en-IN", label: "en-IN (Hinglish)" },
+                  { value: "hi-IN", label: "hi-IN (Hindi)" },
+                ] as const
+              ).map((opt) => {
+                const selected = (state.settings.unityLanguage ?? "en-IN") === opt.value;
+                return (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    onClick={() => updateSettings({ unityLanguage: opt.value })}
+                    className={`cursor-pointer rounded-full border px-3 py-1 text-[11px] font-semibold transition ${
+                      selected
+                        ? "border-teal-300/50 bg-teal-400/25 text-teal-100"
+                        : "border-slate-700 bg-slate-800 text-slate-300 hover:border-slate-500"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
         </div>
       </section>

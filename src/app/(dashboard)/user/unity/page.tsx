@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import {
   AlertCircle,
   BookOpen,
@@ -56,6 +57,8 @@ function BlockIcon({ id, className }: { id: BlockId; className?: string }) {
 }
 
 export default function TodayPage() {
+  const pathname = usePathname();
+  const unityBase = pathname.startsWith("/user/unity") ? "/user/unity" : "/unity";
   const {
     state,
     hydrated,
@@ -640,7 +643,7 @@ export default function TodayPage() {
                               Slotted Study Plan ({formatDuration(todaySchedule.libraryWindowMinutes)} window)
                             </span>
                             <Link
-                              href="/user/unity/syllabus"
+                              href={`${unityBase}/syllabus`}
                               className="text-[11px] text-emerald-300/80 hover:text-emerald-200 transition"
                             >
                               Queue from Syllabus →
@@ -707,7 +710,7 @@ export default function TodayPage() {
                     {block.id === "night-checkin" && (
                       <div className="pl-9">
                         <Link
-                          href="/user/unity/check-in"
+                          href={`${unityBase}/check-in`}
                           className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/30 bg-amber-400/10 px-3 py-1.5 text-xs font-medium text-amber-100 transition hover:bg-amber-400/20"
                         >
                           <MoonStar className="h-3.5 w-3.5" />
@@ -741,7 +744,7 @@ export default function TodayPage() {
                 </p>
               </div>
               <Link
-                href="/user/unity/syllabus"
+                href={`${unityBase}/syllabus`}
                 className="rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 hover:bg-emerald-500/20 transition"
               >
                 Open Syllabus

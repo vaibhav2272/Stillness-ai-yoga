@@ -51,15 +51,19 @@ import {
 } from "@/lib/unity/storage";
 import {
   type DisruptionRescheduleResult,
+  type NoStudyRescheduleResult,
   type SpeechRecognitionInstanceLike,
   applyDisruptionReschedule,
+  applyNoStudyReschedule,
   getSpeechRecognitionCtor,
   getUnityGreeting,
   isMorningNow,
   isSpeechRecognitionSupported,
+  parseFreeTimeActivity,
   speakUnity,
   stopUnitySpeech,
 } from "@/lib/unity/unity";
+import { formatDuration, formatMinutesToTime, parseTimeToMinutes } from "@/lib/unity/schedule";
 
 export type WakeWordStatus = "off" | "listening" | "unsupported" | "error";
 export type CloudSyncState = "local" | "syncing" | "synced" | "offline";
@@ -118,7 +122,9 @@ interface StillnessContextValue {
   removePlannedTask: (taskId: string) => void;
   updatePlannedTaskDuration: (taskId: string, durationMinutes: number) => void;
   addManualLibraryTask: (title: string, durationMinutes: number, track?: TrackId | "reading") => void;
-  applyDisruption: (disruptionText: string) => DisruptionRescheduleResult;
+  applyDisruption: (disruptionText: string, speakReply?: boolean) => DisruptionRescheduleResult;
+  applyNoStudy: (rawText?: string, useHinglish?: boolean) => NoStudyRescheduleResult;
+  scheduleFreeTimeActivity: (activityText: string, durationMinutes: number) => string;
 
   // Syllabus actions
   addSubject: (trackId: TrackId, name: string, code?: string) => string;
@@ -191,7 +197,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
   const [unityOpen, setUnityOpen] = useState(false);
   const [unityMode, setUnityMode] = useState<UnityPopupMode>("briefing");
   const [unityGreeting, setUnityGreeting] = useState<string>(
-    "Yes sir, I'm here. What's your plan for the new day?",
+    "Good morning sir, aaj ka plan kya hai?",
   );
   const [unitySpeaking, setUnitySpeaking] = useState(false);
   const [lastDisruption, setLastDisruption] =
@@ -273,6 +279,13 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
           localState.latestPlan !== null
         ) {
           await saveUnityStateToFirestore(activeUid!, localState);
+        } else if (hasStoredState(null)) {
+          // Seamlessly carry over a guest's browser planner data when they sign in later.
+          const guestState = loadStateFromStorage(null);
+          suppressNextCloudSaveRef.current = true;
+          setState(guestState);
+          saveStateToStorage(guestState, activeUid);
+          await saveUnityStateToFirestore(activeUid!, guestState);
         }
 
         if (!cancelled) {
@@ -342,9 +355,10 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         false,
         () => setUnitySpeaking(true),
         () => setUnitySpeaking(false),
+        state.settings.unityLanguage ?? "en-IN",
       );
     },
-    [state.settings.unityVoiceMuted],
+    [state.settings.unityVoiceMuted, state.settings.unityLanguage],
   );
 
   const openUnity = useCallback(
@@ -354,7 +368,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         : isMorningNow();
       const targetMode: UnityPopupMode =
         mode ?? (morning ? "briefing" : "disruption");
-      const greeting = getUnityGreeting(morning ? "morning" : "later");
+      const greeting = getUnityGreeting(morning ? "morning" : "later", true);
 
       setFocusShieldOpen(false);
       setUnityMode(targetMode);
@@ -368,10 +382,11 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
           false,
           () => setUnitySpeaking(true),
           () => setUnitySpeaking(false),
+          state.settings.unityLanguage ?? "en-IN",
         );
       }
     },
-    [state.settings.unityVoiceMuted],
+    [state.settings.unityVoiceMuted, state.settings.unityLanguage],
   );
 
   const closeUnity = useCallback(() => {
@@ -422,7 +437,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
       recognition = new Ctor();
       recognition.continuous = true;
       recognition.interimResults = true;
-      recognition.lang = "en-IN";
+      recognition.lang = state.settings.unityLanguage ?? "en-IN";
 
       recognition.onresult = (event) => {
         if (cancelled) return;
@@ -478,7 +493,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
       }
       wakeRecRef.current = null;
     };
-  }, [wakeWordActive, openUnity]);
+  }, [wakeWordActive, openUnity, state.settings.unityLanguage]);
 
   const wakeWordStatus: WakeWordStatus = !speechSupported
     ? "unsupported"
@@ -815,7 +830,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
   );
 
   const applyDisruption = useCallback(
-    (disruptionText: string): DisruptionRescheduleResult => {
+    (disruptionText: string, speakReply = true): DisruptionRescheduleResult => {
       const basePlan = state.latestPlan ?? ensurePlanForMutation(state);
       const result = applyDisruptionReschedule(
         basePlan,
@@ -855,12 +870,13 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         };
       });
 
-      if (!state.settings.unityVoiceMuted) {
+      if (speakReply && !state.settings.unityVoiceMuted) {
         speakUnity(
           result.summary,
           false,
           () => setUnitySpeaking(true),
           () => setUnitySpeaking(false),
+          state.settings.unityLanguage ?? "en-IN",
         );
       }
 
@@ -873,6 +889,119 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
       todaySchedule.libraryStart,
       todaySchedule.libraryWindowMinutes,
     ],
+  );
+
+  const applyNoStudy = useCallback(
+    (rawText?: string, useHinglish = false): NoStudyRescheduleResult => {
+      const basePlan = state.latestPlan ?? ensurePlanForMutation(state);
+      const result = applyNoStudyReschedule(
+        basePlan,
+        todaySchedule.libraryStart,
+        todaySchedule.libraryEnd,
+        todaySchedule.libraryWindowMinutes,
+        state.settings.bedtime,
+        useHinglish,
+      );
+
+      setLastDisruption({
+        updatedPlan: result.updatedPlan,
+        keptTasks: [],
+        movedToSunday: result.movedToSunday,
+        minutesTrimmed: basePlan.tomorrowPlan.reduce(
+          (sum, t) => sum + (t.completed ? 0 : t.durationMinutes),
+          0,
+        ),
+        summary: result.summary,
+      });
+
+      setState((prev) => {
+        const { dayMode } = getActiveDayMode(prev.settings, todayKey);
+        const currentLog = getOrCreateLogForDate(
+          prev.logs,
+          todayKey,
+          dayMode,
+          prev.settings,
+        );
+        const tag = rawText?.trim()
+          ? `Unity no-study: "${rawText.trim()}"`
+          : "Unity: no study today (moved tasks to Sunday)";
+        const updatedLog: DailyLog = {
+          ...currentLog,
+          note: currentLog.note ? `${currentLog.note}. ${tag}` : tag,
+          sleepHoursLocked: 8,
+        };
+        return {
+          ...prev,
+          latestPlan: result.updatedPlan,
+          logs: [...prev.logs.filter((l) => l.date !== todayKey), updatedLog]
+            .sort((a, b) => a.date.localeCompare(b.date))
+            .slice(-30),
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+
+      return result;
+    },
+    [
+      ensurePlanForMutation,
+      state,
+      todayKey,
+      todaySchedule.libraryStart,
+      todaySchedule.libraryEnd,
+      todaySchedule.libraryWindowMinutes,
+    ],
+  );
+
+  const scheduleFreeTimeActivity = useCallback(
+    (activityText: string, durationMinutes: number): string => {
+      const choice = parseFreeTimeActivity(activityText);
+      const safeDuration = Math.max(15, Math.min(360, Math.round(durationMinutes)));
+      const startMin = parseTimeToMinutes(todaySchedule.libraryStart);
+      const slotLabel = `${formatMinutesToTime(startMin)}–${formatMinutesToTime(startMin + safeDuration)}`;
+
+      const newTask = {
+        id: `free-time-${Date.now()}`,
+        title: choice.title,
+        track: choice.track,
+        durationMinutes: safeDuration,
+        slotLabel,
+        reason: choice.reason,
+      };
+
+      setState((prev) => {
+        const base = ensurePlanForMutation(prev);
+        const kept = base.tomorrowPlan.filter((t) => !t.id.startsWith("free-time-"));
+        const updatedPlan: AIPlanResult = {
+          ...base,
+          generatedAt: new Date().toISOString(),
+          coachNote: `Scheduled ${choice.title} (${formatDuration(safeDuration)}) for your open evening window. Strict 8h sleep lock stays protected at ${prev.settings.bedtime}.`,
+          tomorrowPlan: [...kept, newTask],
+          adjustments: [
+            `Open window updated by voice: ${choice.title} (${formatDuration(safeDuration)}).`,
+            "Protected: 8h sleep lock, baths, meals & non-study routines.",
+          ],
+          sleepLockedConfirmed: true,
+        };
+        return {
+          ...prev,
+          latestPlan: updatedPlan,
+          lastUpdatedAt: new Date().toISOString(),
+        };
+      });
+
+      setLastDisruption((prev) =>
+        prev
+          ? {
+              ...prev,
+              keptTasks: [newTask],
+              summary: `Scheduled ${choice.title} (${formatDuration(safeDuration)}) before your ${state.settings.bedtime} sleep lock.`,
+            }
+          : prev,
+      );
+
+      return `Wonderful, sir. I've scheduled ${choice.title} for ${formatDuration(safeDuration)} before your ${state.settings.bedtime} sleep lock.`;
+    },
+    [ensurePlanForMutation, todaySchedule.libraryStart, state.settings.bedtime],
   );
 
   const addSubject = useCallback((trackId: TrackId, name: string, code?: string) => {
@@ -1259,6 +1388,8 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     updatePlannedTaskDuration,
     addManualLibraryTask,
     applyDisruption,
+    applyNoStudy,
+    scheduleFreeTimeActivity,
     addSubject,
     updateSubject,
     deleteSubject,

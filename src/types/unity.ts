@@ -70,6 +70,8 @@ export interface UserSettings {
   /** Unity assistant preferences */
   unityWakeWordEnabled: boolean;
   unityVoiceMuted: boolean;
+  /** Recognition & TTS voice preference: Indian English/Hinglish or Hindi/Hinglish */
+  unityLanguage?: "en-IN" | "hi-IN";
   /** Distracting apps tracked by Unity Focus Shield */
   distractingApps: string[];
 }

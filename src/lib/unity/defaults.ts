@@ -56,6 +56,7 @@ export const DEFAULT_SETTINGS: UserSettings = {
   manualDayModeDate: null,
   unityWakeWordEnabled: false,
   unityVoiceMuted: false,
+  unityLanguage: "en-IN",
   distractingApps: ["Instagram", "YouTube", "Reels", "Shorts", "X / Twitter"],
 };
 

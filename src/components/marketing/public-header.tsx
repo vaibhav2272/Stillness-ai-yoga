@@ -1,23 +1,118 @@
+"use client";
+
 import Link from "next/link";
+import { usePathname } from "next/navigation";
+import { CalendarClock, Compass, Layers, LogIn } from "lucide-react";
 import { Logo } from "@/components/shared/logo";
+import { useAuth } from "@/context/auth-context";
+import { getHomeRouteForRole } from "@/lib/permissions";
+import { cn } from "@/lib/utils";
 
 export function PublicHeader() {
+  const pathname = usePathname();
+  const { user, profile, isFirebaseConfigured } = useAuth();
+  const isSignedIn = isFirebaseConfigured && Boolean(user && profile);
+
+  const isUnityActive = pathname === "/" || pathname.startsWith("/unity");
+
   return (
-    <header className="sticky top-0 z-30 border-b border-border-soft/80 bg-canvas/85 backdrop-blur-md">
-      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6 lg:px-8">
-        <Logo href="/" />
-        <nav className="flex items-center gap-2 sm:gap-3">
-          <Link
-            href="/login"
-            className="inline-flex h-10 items-center rounded-xl px-3.5 text-sm font-medium text-slate-body transition-colors hover:bg-surface-muted hover:text-slate-ink"
+    <header className="sticky top-0 z-30 border-b border-border-soft/80 bg-canvas/90 backdrop-blur-md">
+      <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
+        <div className="flex h-16 items-center justify-between gap-3">
+          <Logo href="/" />
+
+          {/* Desktop quick links */}
+          <nav
+            aria-label="Primary navigation"
+            className="hidden md:flex items-center gap-1.5"
           >
-            Sign in
+            <Link
+              href="/"
+              className={cn(
+                "inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-sm font-medium transition-colors",
+                isUnityActive
+                  ? "bg-sage-100 text-sage-800"
+                  : "text-slate-body hover:bg-surface-muted hover:text-slate-ink",
+              )}
+            >
+              <CalendarClock className="h-4 w-4 text-sage-600" />
+              Unity
+            </Link>
+            <Link
+              href="/user/routines"
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-slate-body transition-colors hover:bg-surface-muted hover:text-slate-ink"
+            >
+              <Compass className="h-4 w-4 text-slate-muted" />
+              Yoga &amp; Breathing
+            </Link>
+            <Link
+              href="/coach/routines"
+              className="inline-flex h-9 items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-slate-body transition-colors hover:bg-surface-muted hover:text-slate-ink"
+            >
+              <Layers className="h-4 w-4 text-slate-muted" />
+              Coach Studio
+            </Link>
+          </nav>
+
+          {/* Auth actions */}
+          <div className="flex items-center gap-2">
+            {isSignedIn && profile ? (
+              <Link
+                href={getHomeRouteForRole(profile.role)}
+                className="inline-flex h-10 items-center rounded-xl bg-sage-500 px-4 text-sm font-medium text-white shadow-xs transition-colors hover:bg-sage-600"
+              >
+                Open Workspace
+              </Link>
+            ) : (
+              <>
+                <Link
+                  href="/login"
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl px-3 text-sm font-medium text-slate-body transition-colors hover:bg-surface-muted hover:text-slate-ink"
+                >
+                  <LogIn className="h-4 w-4 sm:hidden" />
+                  <span>Sign in</span>
+                </Link>
+                <Link
+                  href="/register"
+                  className="inline-flex h-10 items-center rounded-xl bg-sage-500 px-3.5 sm:px-4 text-sm font-medium text-white shadow-xs transition-colors hover:bg-sage-600 whitespace-nowrap"
+                >
+                  Get started
+                </Link>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Mobile quick links row */}
+        <nav
+          aria-label="Mobile quick links"
+          className="flex md:hidden items-center gap-1.5 overflow-x-auto pb-2.5 -mx-1 px-1"
+        >
+          <Link
+            href="/"
+            className={cn(
+              "inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-xs font-medium whitespace-nowrap transition-colors",
+              isUnityActive
+                ? "bg-sage-100 text-sage-800"
+                : "border border-border-soft bg-surface text-slate-body",
+            )}
+          >
+            <CalendarClock className="h-3.5 w-3.5 text-sage-600" />
+            Unity
           </Link>
           <Link
-            href="/register"
-            className="inline-flex h-10 items-center rounded-xl bg-sage-500 px-4 text-sm font-medium text-white shadow-xs transition-colors hover:bg-sage-600"
+            href="/user/routines"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-border-soft bg-surface px-3 text-xs font-medium text-slate-body whitespace-nowrap"
           >
-            Get started
+            <Compass className="h-3.5 w-3.5 text-slate-muted" />
+            Yoga &amp; Breathing
+          </Link>
+          <Link
+            href="/coach/routines"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full border border-border-soft bg-surface px-3 text-xs font-medium text-slate-body whitespace-nowrap"
+          >
+            <Layers className="h-3.5 w-3.5 text-slate-muted" />
+            Coach Studio
           </Link>
         </nav>
       </div>

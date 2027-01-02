@@ -29,6 +29,7 @@ function sanitizeSettings(raw: Partial<UserSettings> | undefined): UserSettings 
   }
   merged.unityWakeWordEnabled = Boolean(merged.unityWakeWordEnabled);
   merged.unityVoiceMuted = Boolean(merged.unityVoiceMuted);
+  merged.unityLanguage = merged.unityLanguage === "hi-IN" ? "hi-IN" : "en-IN";
   merged.distractingApps = Array.isArray(merged.distractingApps)
     ? merged.distractingApps
         .map((a) => String(a).trim())
