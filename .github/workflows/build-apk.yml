@@ -14,10 +14,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           cache: npm
 
       - name: Setup Java 21
@@ -29,8 +29,23 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify Capacitor inputs
+        run: |
+          node -v
+          test -f capacitor.config.ts
+          test -f public/index.html
+          test -f public/offline.html
+
       - name: Sync Capacitor Android project
         run: npx cap sync android
+
+      - name: Ensure Android SDK 37 platform & licenses
+        run: |
+          SDK_MANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDK_MANAGER" ]; then
+            yes | "$SDK_MANAGER" --licenses >/dev/null || true
+            "$SDK_MANAGER" "platforms;android-37" >/dev/null || true
+          fi
 
       - name: Build Debug APK
         working-directory: android
