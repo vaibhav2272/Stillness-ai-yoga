@@ -281,6 +281,7 @@ export function buildDailySchedule(
       durationMinutes: dayMode === "sunday" ? 0 : collegeDuration,
       offToday: dayMode === "sunday",
       locked: false,
+      isImportant: dayMode === "college",
     },
     {
       id: "bath-2",

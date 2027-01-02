@@ -87,6 +87,7 @@ export interface RoutineBlock {
   durationMinutes: number;
   locked?: boolean;
   offToday?: boolean;
+  isImportant?: boolean;
   note?: string;
   splitDetail?: {
     amStart: string;
@@ -141,6 +142,7 @@ export interface PlannedTask {
   topicId?: string;
   subjectName?: string;
   completed?: boolean;
+  isImportant?: boolean;
 }
 
 export interface AIPlanResult {
@@ -175,6 +177,7 @@ export interface UpcomingEvent {
   time?: string; // e.g. "16:00" or "all-day"
   durationMinutes?: number;
   type: UpcomingEventType;
+  isImportant?: boolean;
   createdAt: string;
 }
 

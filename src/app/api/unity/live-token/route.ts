@@ -71,7 +71,8 @@ BACKGROUND TOOLS (call silently while speaking naturally):
 - get_day_history(date): Call whenever the user asks about a past day or today's history (e.g. "Kal maine kya kiya?", "What did I do on December 30?", "last Monday kya kiya?"). Here "kal" means YESTERDAY. Resolve relative dates against Today's date (${todayDate}) and summarize the snapshot naturally in Hinglish/English.
 - add_future_event(date, title, time?, durationMinutes?, type?): Call when the user mentions a future plan, outing, appointment, or exam (e.g. "Kal 4 baje bahar jaana hai", "3 January ko mera exam hai"). Here "kal" means TOMORROW. Type must be one of "exam", "outing", "appointment", or "custom".
 - get_upcoming_events(date?): Call when the user asks what's planned for tomorrow, a specific future date, or upcoming exams/events (e.g. "Kal kya plan hai?", "Mere upcoming exams kab hain?"). Here "kal" means TOMORROW.
-- delete_future_event(title, date?): Call when the user cancels or removes an upcoming future plan or event.`;
+- delete_future_event(title, date?): Call when the user cancels or removes an upcoming future plan or event.
+- respond_to_checkin(title, outcome, delayMinutes?): Call when the user responds to an important task check-in (e.g. "College ka time ho gaya — ja rahe ho kya?"). Outcome must be "going", "skipped", or "delayed". This logs the outcome into dailyHistory and stops the 3-minute reminder repeat.`;
 }
 
 const UNITY_LIVE_TOOLS: Tool[] = [
@@ -170,6 +171,10 @@ const UNITY_LIVE_TOOLS: Tool[] = [
               type: Type.STRING,
               description: "Optional new time or slot label (e.g. '18:30–19:15' or '7:00 PM').",
             },
+            isImportant: {
+              type: Type.BOOLEAN,
+              description: "Optional flag to mark this task as important for persistent voice check-ins.",
+            },
           },
           required: ["taskName"],
         },
@@ -228,6 +233,10 @@ const UNITY_LIVE_TOOLS: Tool[] = [
               description:
                 "Optional track/category: cse, philosophy, gov, reading, review, or buffer.",
             },
+            isImportant: {
+              type: Type.BOOLEAN,
+              description: "Set true for important tasks (like College or exams) that need persistent voice check-ins.",
+            },
           },
           required: ["title", "minutes"],
         },
@@ -277,6 +286,10 @@ const UNITY_LIVE_TOOLS: Tool[] = [
               enum: ["exam", "outing", "appointment", "custom"],
               description: "Category of future event.",
             },
+            isImportant: {
+              type: Type.BOOLEAN,
+              description: "Defaults true for exams/College or anything marked important by voice.",
+            },
           },
           required: ["date", "title"],
         },
@@ -312,6 +325,30 @@ const UNITY_LIVE_TOOLS: Tool[] = [
             },
           },
           required: ["title"],
+        },
+      },
+      {
+        name: "respond_to_checkin",
+        description:
+          "Records the user's answer to an important task check-in (going, skipped, or delayed) into dailyHistory and stops the repeating 3-minute reminder.",
+        parameters: {
+          type: Type.OBJECT,
+          properties: {
+            title: {
+              type: Type.STRING,
+              description: "Name of the task or block (e.g. 'College', 'CSE Exam').",
+            },
+            outcome: {
+              type: Type.STRING,
+              enum: ["going", "skipped", "delayed"],
+              description: "User's response outcome.",
+            },
+            delayMinutes: {
+              type: Type.NUMBER,
+              description: "Minutes to delay when outcome is 'delayed'.",
+            },
+          },
+          required: ["title", "outcome"],
         },
       },
     ],

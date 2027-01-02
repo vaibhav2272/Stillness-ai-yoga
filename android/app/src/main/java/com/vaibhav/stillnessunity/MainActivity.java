@@ -1,14 +1,162 @@
 package com.vaibhav.stillnessunity;
 
+import android.Manifest;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
+import android.webkit.JavascriptInterface;
+import android.webkit.PermissionRequest;
+import android.webkit.WebChromeClient;
+import android.webkit.WebView;
 import androidx.activity.EdgeToEdge;
+import androidx.core.app.ActivityCompat;
+import androidx.core.content.ContextCompat;
 import com.getcapacitor.BridgeActivity;
+import java.util.ArrayList;
+import java.util.List;
 
 public class MainActivity extends BridgeActivity {
+    private static final int REQ_RUNTIME_PERMS = 6101;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         EdgeToEdge.enable(this);
+
+        // #3 Create custom "ting-tong" notification channel & default 05:30 / 21:30 Sleep Lock alarms
+        UnitySleepAlarmReceiver.ensureChimeChannel(this);
+        UnitySleepAlarmReceiver.scheduleDailyAlarms(this, "21:30", "05:30");
+
+        requestNeededPermissions();
+        configureWebViewBridge();
+    }
+
+    private void requestNeededPermissions() {
+        List<String> missing = new ArrayList<>();
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.RECORD_AUDIO);
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.CAMERA);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS);
+        }
+        if (!missing.isEmpty()) {
+            ActivityCompat.requestPermissions(
+                this,
+                missing.toArray(new String[0]),
+                REQ_RUNTIME_PERMS
+            );
+        }
+    }
+
+    private void configureWebViewBridge() {
+        if (getBridge() == null || getBridge().getWebView() == null) return;
+        WebView webView = getBridge().getWebView();
+        webView.getSettings().setMediaPlaybackRequiresUserGesture(false);
+        webView.addJavascriptInterface(new UnityNativeBridge(), "UnityNative");
+
+        final WebChromeClient baseClient = webView.getWebChromeClient();
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onPermissionRequest(final PermissionRequest request) {
+                // #2 Grant WebView mic/camera permissions cleanly so Gemini Live HD never cuts out.
+                runOnUiThread(() -> {
+                    List<String> allowed = new ArrayList<>();
+                    for (String res : request.getResources()) {
+                        if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)
+                                || PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                            allowed.add(res);
+                        }
+                    }
+                    if (!allowed.isEmpty()) {
+                        request.grant(allowed.toArray(new String[0]));
+                    } else if (baseClient != null) {
+                        baseClient.onPermissionRequest(request);
+                    } else {
+                        request.deny();
+                    }
+                });
+            }
+
+            @Override
+            public boolean onConsoleMessage(android.webkit.ConsoleMessage consoleMessage) {
+                if (baseClient != null) return baseClient.onConsoleMessage(consoleMessage);
+                return super.onConsoleMessage(consoleMessage);
+            }
+
+            @Override
+            public boolean onShowFileChooser(
+                WebView view,
+                android.webkit.ValueCallback<Uri[]> filePathCallback,
+                FileChooserParams fileChooserParams
+            ) {
+                if (baseClient != null) {
+                    return baseClient.onShowFileChooser(view, filePathCallback, fileChooserParams);
+                }
+                return super.onShowFileChooser(view, filePathCallback, fileChooserParams);
+            }
+        });
+    }
+
+    public class UnityNativeBridge {
+        @JavascriptInterface
+        public void pauseWakeWordService() {
+            try {
+                Intent intent = new Intent(MainActivity.this, UnityWakeWordService.class);
+                intent.setAction(UnityWakeWordService.ACTION_PAUSE);
+                startService(intent);
+            } catch (IllegalStateException | SecurityException ignored) {
+                // Safe no-op if service is not currently running.
+            }
+        }
+
+        @JavascriptInterface
+        public void resumeWakeWordService() {
+            if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
+                    != PackageManager.PERMISSION_GRANTED) {
+                return;
+            }
+            try {
+                Intent intent = new Intent(MainActivity.this, UnityWakeWordService.class);
+                intent.setAction(UnityWakeWordService.ACTION_START);
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    startForegroundService(intent);
+                } else {
+                    startService(intent);
+                }
+            } catch (IllegalStateException | SecurityException ignored) {
+                // Safe no-op when background launch restrictions apply.
+            }
+        }
+
+        @JavascriptInterface
+        public boolean hasOverlayPermission() {
+            return Settings.canDrawOverlays(MainActivity.this);
+        }
+
+        @JavascriptInterface
+        public void requestOverlayPermission() {
+            if (!Settings.canDrawOverlays(MainActivity.this)) {
+                Intent intent = new Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())
+                );
+                startActivity(intent);
+            }
+        }
+
+        @JavascriptInterface
+        public void scheduleSleepAlarms(String bedtime, String wakeTime) {
+            UnitySleepAlarmReceiver.scheduleDailyAlarms(MainActivity.this, bedtime, wakeTime);
+        }
     }
 }

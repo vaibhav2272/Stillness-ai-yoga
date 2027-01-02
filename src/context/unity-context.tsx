@@ -145,7 +145,7 @@ interface StillnessContextValue {
   addManualLibraryTask: (title: string, durationMinutes: number, track?: TrackId | "reading") => void;
   updateTask: (
     taskId: string,
-    updates: Partial<Pick<PlannedTask, "title" | "durationMinutes" | "slotLabel" | "completed" | "track">>,
+    updates: Partial<Pick<PlannedTask, "title" | "durationMinutes" | "slotLabel" | "completed" | "track" | "isImportant">>,
   ) => { ok: boolean; task?: PlannedTask; list?: "today" | "sunday"; snapshot: StillnessState };
   deleteTask: (taskId: string) => { ok: boolean; task?: PlannedTask; list?: "today" | "sunday"; snapshot: StillnessState };
   deleteAllTasksExcept: (keepKeywords: string[]) => {
@@ -161,6 +161,7 @@ interface StillnessContextValue {
     track?: PlannedTask["track"];
     slotLabel?: string;
     reason?: string;
+    isImportant?: boolean;
   }) => PlannedTask | null;
   getDayHistory: (dateQuery: string) => {
     found: boolean;
@@ -174,6 +175,7 @@ interface StillnessContextValue {
     time?: string;
     durationMinutes?: number;
     type?: string;
+    isImportant?: boolean;
   }) => { ok: boolean; event?: UpcomingEvent; snapshot: StillnessState };
   getUpcomingEvents: (dateQuery?: string) => {
     dateFilter: string | null;
@@ -183,6 +185,12 @@ interface StillnessContextValue {
     title: string,
     dateQuery?: string,
   ) => { ok: boolean; deletedEvent?: UpcomingEvent; snapshot: StillnessState };
+  recordCheckInOutcome: (input: {
+    title: string;
+    outcome: "going" | "skipped" | "delayed";
+    delayMinutes?: number;
+    isCollege?: boolean;
+  }) => { ok: boolean; snapshot: StillnessState };
   applyDisruption: (disruptionText: string, speakReply?: boolean) => DisruptionRescheduleResult;
   applyNoStudy: (rawText?: string, useHinglish?: boolean) => NoStudyRescheduleResult;
   scheduleFreeTimeActivity: (activityText: string, durationMinutes: number) => string;
@@ -978,6 +986,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
       time?: string;
       durationMinutes?: number;
       type?: string;
+      isImportant?: boolean;
     }): { ok: boolean; event?: UpcomingEvent; snapshot: StillnessState } => {
       const cleanTitle = input.title.trim();
       if (!cleanTitle) {
@@ -985,6 +994,12 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
       }
 
       const resolvedDate = resolveFutureDateQuery(input.date, todayKey);
+      const eventType = normalizeEventType(input.type);
+      const important =
+        typeof input.isImportant === "boolean"
+          ? input.isImportant
+          : eventType === "exam" || /\bcollege\b/i.test(cleanTitle);
+
       const event: UpcomingEvent = {
         id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         date: resolvedDate,
@@ -996,7 +1011,8 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
           input.durationMinutes > 0
             ? Math.min(720, Math.round(input.durationMinutes))
             : undefined,
-        type: normalizeEventType(input.type),
+        type: eventType,
+        isImportant: important,
         createdAt: new Date().toISOString(),
       };
 
@@ -1024,6 +1040,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
                   durationMinutes: event.durationMinutes ?? 60,
                   slotLabel: event.time ?? "Scheduled today",
                   reason: `Upcoming ${event.type} auto-applied for ${event.date}.`,
+                  isImportant: event.isImportant,
                 },
               ],
             };
@@ -1106,6 +1123,56 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     [commitState, todayKey],
   );
 
+  const recordCheckInOutcome = useCallback(
+    (input: {
+      title: string;
+      outcome: "going" | "skipped" | "delayed";
+      delayMinutes?: number;
+      isCollege?: boolean;
+    }): { ok: boolean; snapshot: StillnessState } => {
+      const label = input.title.trim() || "Task";
+      const isCol = input.isCollege || /\bcollege\b/i.test(label);
+
+      const snapshot = commitState(
+        (prev) => {
+          if (isCol && input.outcome === "skipped") {
+            return {
+              ...prev,
+              settings: {
+                ...prev.settings,
+                manualDayModeOverride: "sunday",
+                manualDayModeDate: todayKey,
+                sleepDurationMinutes: STRICT_SLEEP_MINUTES,
+              },
+              lastUpdatedAt: new Date().toISOString(),
+            };
+          }
+          return {
+            ...prev,
+            lastUpdatedAt: new Date().toISOString(),
+          };
+        },
+        input.outcome === "going"
+          ? {
+              note: `Confirmed starting: ${label}`,
+            }
+          : input.outcome === "skipped"
+            ? {
+                collegeOff: isCol ? true : undefined,
+                skippedToAdd: [
+                  isCol ? "College OFF (check-in)" : `Skipped: ${label}`,
+                ],
+              }
+            : {
+                note: `Delayed ${label} by ${input.delayMinutes ?? 15}m`,
+              },
+      );
+
+      return { ok: true, snapshot };
+    },
+    [commitState, todayKey],
+  );
+
   // Auto-apply any upcomingEvents matching todayKey into today's active schedule
   // (keeps strict 8-hour Sleep Lock protected).
   useEffect(() => {
@@ -1129,6 +1196,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         durationMinutes: ev.durationMinutes ?? 60,
         slotLabel: ev.time ?? "Scheduled today",
         reason: `Auto-applied ${ev.type} for ${ev.date}.`,
+        isImportant: ev.isImportant ?? ev.type === "exam",
       }));
       return {
         ...prev,
@@ -1283,10 +1351,15 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
       track?: PlannedTask["track"];
       slotLabel?: string;
       reason?: string;
+      isImportant?: boolean;
     }): PlannedTask | null => {
       const clean = task.title.trim();
       if (!clean) return null;
       const safeMins = Math.max(5, Math.min(240, Math.round(task.durationMinutes || 30)));
+      const important =
+        typeof task.isImportant === "boolean"
+          ? task.isImportant
+          : /\b(college|exam|important|test|viva|zaroori)\b/i.test(clean);
       const created: PlannedTask = {
         id: `unity-task-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
         title: clean,
@@ -1295,6 +1368,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
         slotLabel: task.slotLabel?.trim() || "Added via Unity",
         reason: task.reason?.trim() || "Added to today's plan.",
         completed: false,
+        isImportant: important,
       };
 
       commitState((prev) => {
@@ -1318,7 +1392,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
   const updateTask = useCallback(
     (
       taskId: string,
-      updates: Partial<Pick<PlannedTask, "title" | "durationMinutes" | "slotLabel" | "completed" | "track">>,
+      updates: Partial<Pick<PlannedTask, "title" | "durationMinutes" | "slotLabel" | "completed" | "track" | "isImportant">>,
     ): { ok: boolean; task?: PlannedTask; list?: "today" | "sunday"; snapshot: StillnessState } => {
       let updatedTask: PlannedTask | undefined;
       let foundList: "today" | "sunday" | undefined;
@@ -1344,6 +1418,10 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
               ? updates.completed
               : t.completed;
           const nextTrack = updates.track ?? t.track;
+          const nextImportant =
+            typeof updates.isImportant === "boolean"
+              ? updates.isImportant
+              : t.isImportant;
           return {
             ...t,
             title: nextTitle,
@@ -1351,6 +1429,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
             slotLabel: nextSlot,
             completed: nextCompleted,
             track: nextTrack,
+            isImportant: nextImportant,
           };
         };
 
@@ -2074,6 +2153,7 @@ export function UnityProvider({ children }: { children: React.ReactNode }) {
     addFutureEvent,
     getUpcomingEvents,
     deleteFutureEvent,
+    recordCheckInOutcome,
     applyDisruption,
     applyNoStudy,
     scheduleFreeTimeActivity,

@@ -22,6 +22,14 @@ import {
   type UnityToolCall,
 } from "@/lib/unity/live-client";
 import {
+  PERSISTENT_CHECKIN_INTERVAL_MS,
+  findDueImportantCheckIn,
+  fireTaskNotification,
+  pauseNativeWakeWordForLive,
+  resumeNativeWakeWordAfterLive,
+  scheduleNativeDayNotifications,
+} from "@/lib/unity/notifications";
+import {
   buildDailySchedule,
   formatDuration,
   getActiveDayMode,
@@ -67,6 +75,7 @@ export function UnityVoiceHome() {
     addFutureEvent,
     getUpcomingEvents,
     deleteFutureEvent,
+    recordCheckInOutcome,
     applyDisruption,
     applyNoStudy,
     skipCollegeToday,
@@ -97,7 +106,16 @@ export function UnityVoiceHome() {
   const [errorText, setErrorText] = useState<string | null>(null);
   const [awaitingFreeTime, setAwaitingFreeTime] = useState(false);
   const [freeMinutesOpen, setFreeMinutesOpen] = useState(0);
+  const [activeCheckIn, setActiveCheckIn] = useState<{
+    key: string;
+    title: string;
+    isCollege: boolean;
+    question: string;
+  } | null>(null);
   const [clockTick, setClockTick] = useState(0);
+
+  const handledCheckInsRef = useRef<Set<string>>(new Set());
+  const checkInRepeatTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const liveClientRef = useRef<UnityGeminiLiveClient | null>(null);
   const recRef = useRef<SpeechRecognitionInstanceLike | null>(null);
@@ -150,6 +168,99 @@ export function UnityVoiceHome() {
     );
   }, [hydrated, clockTick, todaySchedule.blocks, state.settings.bedtime]);
 
+  const stopCheckInLoop = useCallback(() => {
+    if (checkInRepeatTimerRef.current) {
+      clearInterval(checkInRepeatTimerRef.current);
+      checkInRepeatTimerRef.current = null;
+    }
+  }, []);
+
+  const acknowledgeCheckIn = useCallback(
+    (outcome: "going" | "skipped" | "delayed", delayMinutes?: number) => {
+      stopCheckInLoop();
+      if (!activeCheckIn) return;
+      handledCheckInsRef.current.add(activeCheckIn.key);
+      const res = recordCheckInOutcome({
+        title: activeCheckIn.title,
+        outcome,
+        delayMinutes,
+        isCollege: activeCheckIn.isCollege,
+      });
+      latestStateRef.current = res.snapshot;
+      setActiveCheckIn(null);
+      if (outcome === "delayed") {
+        const waitMs = Math.max(1, delayMinutes ?? 15) * 60 * 1000;
+        const snapshotCheckIn = activeCheckIn;
+        window.setTimeout(() => {
+          setActiveCheckIn(snapshotCheckIn);
+          void fireTaskNotification(
+            `Unity Check-In: ${snapshotCheckIn.title}`,
+            snapshotCheckIn.question,
+            true,
+          );
+        }, waitMs);
+      }
+    },
+    [activeCheckIn, recordCheckInOutcome, stopCheckInLoop],
+  );
+
+  // Sync native Android notifications + daily 05:30 / 21:30 Sleep Lock alarms.
+  useEffect(() => {
+    if (!hydrated || todayKey === "1970-01-01") return;
+    void scheduleNativeDayNotifications({
+      blocks: todaySchedule.blocks,
+      tasks: state.latestPlan?.tomorrowPlan ?? [],
+      events: state.upcomingEvents ?? [],
+      todayKey,
+      bedtime: state.settings.bedtime,
+      wakeTime: todaySchedule.wakeTime,
+    });
+  }, [
+    hydrated,
+    todayKey,
+    todaySchedule.blocks,
+    todaySchedule.wakeTime,
+    state.settings.bedtime,
+    state.latestPlan?.tomorrowPlan,
+    state.upcomingEvents,
+  ]);
+
+  // Monitor important tasks / College / exams for persistent ~3-min check-ins.
+  useEffect(() => {
+    void clockTick;
+    if (!hydrated || activeCheckIn) return;
+    const due = findDueImportantCheckIn(
+      todaySchedule.blocks,
+      state.latestPlan?.tomorrowPlan ?? [],
+      state.upcomingEvents ?? [],
+      todayKey,
+      handledCheckInsRef.current,
+    );
+    if (!due) return;
+
+    setActiveCheckIn(due);
+    setReplyText(due.question);
+    void fireTaskNotification(`Unity Check-In: ${due.title}`, due.question, true);
+
+    stopCheckInLoop();
+    checkInRepeatTimerRef.current = setInterval(() => {
+      void fireTaskNotification(`Still waiting: ${due.title}`, due.question, true);
+    }, PERSISTENT_CHECKIN_INTERVAL_MS);
+  }, [
+    clockTick,
+    hydrated,
+    activeCheckIn,
+    todayKey,
+    todaySchedule.blocks,
+    state.latestPlan?.tomorrowPlan,
+    state.upcomingEvents,
+    stopCheckInLoop,
+  ]);
+
+  useEffect(() => {
+    return () => stopCheckInLoop();
+  }, [stopCheckInLoop]);
+
   const stopFallbackListening = useCallback(() => {
     if (recRef.current) {
       try {
@@ -172,6 +283,7 @@ export function UnityVoiceHome() {
       client.disconnect();
     }
     setLiveSessionActive(false);
+    resumeNativeWakeWordAfterLive();
     setLiveModeActive(false);
     setLiveMuted(false);
     setLiveState("idle");
@@ -261,11 +373,16 @@ export function UnityVoiceHome() {
           typeof call.args.newTime === "string"
             ? call.args.newTime.trim()
             : undefined;
+        const isImportant =
+          typeof call.args.isImportant === "boolean"
+            ? call.args.isImportant
+            : undefined;
 
         const res = updateTask(target.id, {
           title: newTitle || undefined,
           durationMinutes: newMinutes,
           slotLabel: newTime || undefined,
+          isImportant,
         });
         latestStateRef.current = res.snapshot;
         return {
@@ -370,6 +487,10 @@ export function UnityVoiceHome() {
           typeof call.args.category === "string"
             ? call.args.category
             : undefined;
+        const isImportant =
+          typeof call.args.isImportant === "boolean"
+            ? call.args.isImportant
+            : undefined;
         if (!title) {
           return { ok: false, error: "Task title is required." };
         }
@@ -379,6 +500,7 @@ export function UnityVoiceHome() {
           track: normalizeTaskCategory(category),
           slotLabel: "Added via Unity",
           reason: "Added by voice in Unity Live.",
+          isImportant,
         });
         latestStateRef.current = getLatestState();
         return {
@@ -418,7 +540,18 @@ export function UnityVoiceHome() {
           Number.isFinite(rawMins) && rawMins > 0 ? Math.round(rawMins) : undefined;
         const type =
           typeof call.args.type === "string" ? call.args.type : "custom";
-        const res = addFutureEvent({ date, title, time, durationMinutes, type });
+        const isImportant =
+          typeof call.args.isImportant === "boolean"
+            ? call.args.isImportant
+            : undefined;
+        const res = addFutureEvent({
+          date,
+          title,
+          time,
+          durationMinutes,
+          type,
+          isImportant,
+        });
         latestStateRef.current = res.snapshot;
         return {
           ok: res.ok,
@@ -454,9 +587,35 @@ export function UnityVoiceHome() {
         };
       }
 
+      if (call.name === "respond_to_checkin") {
+        const title = String(call.args.title ?? activeCheckIn?.title ?? "Task");
+        const rawOutcome = String(call.args.outcome ?? "going");
+        const outcome: "going" | "skipped" | "delayed" =
+          rawOutcome === "skipped" || rawOutcome === "delayed"
+            ? rawOutcome
+            : "going";
+        const rawDelay = Number(call.args.delayMinutes);
+        const delayMinutes =
+          Number.isFinite(rawDelay) && rawDelay > 0 ? Math.round(rawDelay) : 15;
+        stopCheckInLoop();
+        if (activeCheckIn) {
+          handledCheckInsRef.current.add(activeCheckIn.key);
+        }
+        const res = recordCheckInOutcome({
+          title,
+          outcome,
+          delayMinutes,
+          isCollege: /\bcollege\b/i.test(title),
+        });
+        latestStateRef.current = res.snapshot;
+        setActiveCheckIn(null);
+        return { ok: true, title, outcome, delayMinutes };
+      }
+
       return { ok: false, error: `Unknown tool: ${call.name}` };
     },
     [
+      activeCheckIn,
       addFutureEvent,
       addTask,
       applyNoStudy,
@@ -466,9 +625,11 @@ export function UnityVoiceHome() {
       getDayHistory,
       getLatestState,
       getUpcomingEvents,
+      recordCheckInOutcome,
       rescheduleCollege,
       scheduleFreeTimeActivity,
       skipCollegeToday,
+      stopCheckInLoop,
       updateTask,
     ],
   );
@@ -836,6 +997,7 @@ export function UnityVoiceHome() {
     setLiveError(null);
     stopFallbackListening();
     stopUnitySpeech();
+    pauseNativeWakeWordForLive();
     setLiveSessionActive(true);
     setLiveState("connecting");
     setLiveModeActive(true);
@@ -1188,6 +1350,38 @@ export function UnityVoiceHome() {
           </button>
         </div>
       </div>
+
+      {/* Transient inline check-in pill — visible ONLY when an important task is ringing */}
+      {activeCheckIn && (
+        <div className="relative mt-5 max-w-md rounded-2xl border border-amber-300/45 bg-amber-500/12 px-4 py-3 text-center">
+          <p className="text-xs font-medium text-amber-100">
+            {activeCheckIn.question}
+          </p>
+          <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => acknowledgeCheckIn("going")}
+              className="cursor-pointer rounded-full border border-emerald-300/45 bg-emerald-500/20 px-3.5 py-1 text-[11px] font-semibold text-emerald-100 transition hover:bg-emerald-500/30"
+            >
+              Going / Starting
+            </button>
+            <button
+              type="button"
+              onClick={() => acknowledgeCheckIn("delayed", 15)}
+              className="cursor-pointer rounded-full border border-amber-300/45 bg-amber-500/20 px-3.5 py-1 text-[11px] font-medium text-amber-100 transition hover:bg-amber-500/30"
+            >
+              Delay 15m
+            </button>
+            <button
+              type="button"
+              onClick={() => acknowledgeCheckIn("skipped")}
+              className="cursor-pointer rounded-full border border-rose-300/40 bg-rose-500/15 px-3.5 py-1 text-[11px] font-medium text-rose-100 transition hover:bg-rose-500/25"
+            >
+              Skip
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Free-time quick reply chips after "no study today" */}
       {awaitingFreeTime && (

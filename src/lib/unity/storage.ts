@@ -125,6 +125,8 @@ export function validateAndNormalizeState(input: unknown): StillnessState {
           ? Math.min(720, Math.round(ev.durationMinutes))
           : undefined,
       type: validEventTypes.has(ev.type) ? ev.type : "custom",
+      isImportant:
+        typeof ev.isImportant === "boolean" ? ev.isImportant : ev.type === "exam",
       createdAt: typeof ev.createdAt === "string" ? ev.createdAt : new Date().toISOString(),
     }))
     .sort((a, b) => a.date.localeCompare(b.date) || (a.time ?? "").localeCompare(b.time ?? ""))
